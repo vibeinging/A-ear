@@ -14,6 +14,10 @@ enum AppEnvironment {
         /// A folder to use as the recordings location from the start.
         var externalFolder: URL?
         var chunkSeconds: Double?
+        /// Optional main-window tab (`timeline` / `todos` / `settings`) to open immediately on launch.
+        var openSection: String?
+        /// Whether to immediately show the floating Todo panel in pinned mode (without persisting to UserDefaults).
+        var showFloatingTodo: Bool = false
 
         static let none = Overrides()
     }
@@ -35,6 +39,8 @@ enum AppEnvironment {
         overrides.exitAfter = number("AEAR_EXIT_AFTER")
         overrides.externalFolder = folder("AEAR_STORAGE")
         overrides.chunkSeconds = number("AEAR_CHUNK_SECONDS")
+        overrides.openSection = environment["AEAR_OPEN_WINDOW"].flatMap { $0.isEmpty ? nil : $0.lowercased() }
+        overrides.showFloatingTodo = environment["AEAR_SHOW_FLOATING_TODO"] == "1"
         return overrides
     }
 

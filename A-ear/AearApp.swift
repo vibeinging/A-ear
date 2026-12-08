@@ -13,9 +13,11 @@ struct AearApp: App {
     @StateObject private var updater = AppUpdateController()
     @State private var section = MainWindow.Section.timeline
     @State private var didCheckOnboarding = false
+    private let launchOverrides: AppEnvironment.Overrides
 
     init() {
         let overrides = AppEnvironment.overrides(from: ProcessInfo.processInfo.environment)
+        self.launchOverrides = overrides
         AppEnvironment.apply(overrides)
         do {
             let store = try Store()
@@ -64,6 +66,19 @@ struct AearApp: App {
                 if controller.needsOnboarding {
                     NSApp.activate(ignoringOtherApps: true)
                     openWindow(id: Self.onboardingWindowID)
+                }
+                if let target = launchOverrides.openSection {
+                    switch target {
+                    case "timeline": section = .timeline
+                    case "todos": section = .todos
+                    case "settings": section = .settings
+                    default: break
+                    }
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: Self.mainWindowID)
+                }
+                if launchOverrides.showFloatingTodo {
+                    transcript.showFloatingTodoPreview()
                 }
                 updater.checkOnLaunchIfNeeded()
             }

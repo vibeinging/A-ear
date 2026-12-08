@@ -485,6 +485,16 @@ final class TranscriptController: ObservableObject {
         floatingTodoPanel?.updateMode(pinned: pinned)
     }
 
+    /// Shows the floating Todo overlay in pinned mode purely in memory without modifying `UserDefaults`.
+    func showFloatingTodoPreview() {
+        isFloatingTodoVisible = true
+        isFloatingTodoPinned = true
+        if floatingTodoPanel == nil {
+            floatingTodoPanel = FloatingTodoPanelController(transcript: self)
+        }
+        floatingTodoPanel?.show(pinned: true)
+    }
+
     private func showFloatingTodoPanel() {
         if floatingTodoPanel == nil {
             floatingTodoPanel = FloatingTodoPanelController(transcript: self)
