@@ -9,10 +9,12 @@
 
 <h3>👉 <a href="https://github.com/vibeinging/A-ear/releases">点这里前往下载 Mac 安装包（已通过苹果官方公证）</a></h3>
 
-[![适用系统](https://img.shields.io/badge/支持系统-macOS%2026%2B%20%7C%20iPhone%20%7C%20Apple%20Watch-0A84FF?style=flat-square)](#3-步轻松上手)
-[![最新版本](https://img.shields.io/github/v/release/vibeinging/A-ear?label=最新版本&style=flat-square&color=16A34A)](https://github.com/vibeinging/A-ear/releases)
-[![隐私安全](https://img.shields.io/badge/隐私-100%25%20仅存本机-10B981?style=flat-square)](#隐私安全吗)
-[![开源协议](https://img.shields.io/badge/开源协议-MIT-blue.svg?style=flat-square)](LICENSE)
+<p>
+  <code>macOS 26+ · iPhone · Apple Watch</code> &nbsp;|&nbsp;
+  <a href="https://github.com/vibeinging/A-ear/releases">最新版本 v0.1.0</a> &nbsp;|&nbsp;
+  <code>100% 仅存本机</code> &nbsp;|&nbsp;
+  <a href="LICENSE">MIT 免费开源</a>
+</p>
 
 [界面预览](#界面预览) · [它能帮你做什么](#它能帮你做什么) · [3 步轻松上手](#3-步轻松上手) · [隐私安全吗](#隐私安全吗) · [常见问题](#常见问题)
 
