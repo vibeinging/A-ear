@@ -42,6 +42,7 @@ struct MenuBarPopover: View {
                     }
                     if let release = updater.availableRelease {
                         Button {
+                            updater.pendingOpenUpdateTab = true
                             open(.settings)
                         } label: {
                             HStack(spacing: 6) {

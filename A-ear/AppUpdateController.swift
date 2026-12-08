@@ -17,6 +17,7 @@ final class AppUpdateController: ObservableObject {
     }
 
     @Published private(set) var state: State = .idle
+    @Published var pendingOpenUpdateTab = false
 
     private let lastCheckKey = "aear.lastUpdateCheckMS"
     private let checkIntervalMS: Int64 = 12 * 60 * 60 * 1000
@@ -134,8 +135,11 @@ final class AppUpdateController: ObservableObject {
                 }.value
 
                 var stagingBundleURL: URL?
+                var didDetach = false
                 defer {
-                    Self.detachDMG(mountPoint)
+                    if !didDetach {
+                        Self.detachDMG(mountPoint)
+                    }
                     if stagingBundleURL == nil {
                         try? FileManager.default.removeItem(at: tempDir)
                     }
@@ -152,6 +156,8 @@ final class AppUpdateController: ObservableObject {
                     let destDMG = downloads.appendingPathComponent(release.dmgAssetName)
                     try? FileManager.default.removeItem(at: destDMG)
                     try FileManager.default.copyItem(at: dmgURL, to: destDMG)
+                    Self.detachDMG(mountPoint)
+                    didDetach = true
                     try? FileManager.default.removeItem(at: tempDir)
                     NSWorkspace.shared.activateFileViewerSelecting([destDMG])
                     self.state = .error("当前位置不可直接覆盖更新（请勿从只读磁盘镜像运行）。已将新版安装包保存到「下载」目录，请手动拖入「应用程序」。")
@@ -164,6 +170,10 @@ final class AppUpdateController: ObservableObject {
                 try await Task.detached(priority: .userInitiated) {
                     try Self.runProcess("/usr/bin/ditto", arguments: [newAppURL.path, staged.path])
                 }.value
+
+                // Explicitly eject the DMG before terminating so Finder doesn't keep an extra volume mounted.
+                Self.detachDMG(mountPoint)
+                didDetach = true
 
                 try Self.launchSelfReplaceHelper(
                     parentPID: ProcessInfo.processInfo.processIdentifier,

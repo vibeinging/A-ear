@@ -151,6 +151,16 @@ struct SettingsPane: View {
             if llmAPIKey.isEmpty {
                 llmAPIKey = KeychainSecret.load(account: LLMClient.keychainAccount) ?? ""
             }
+            if updater.pendingOpenUpdateTab {
+                selectedTab = .storage
+                updater.pendingOpenUpdateTab = false
+            }
+        }
+        .onChange(of: updater.pendingOpenUpdateTab) { _, shouldOpen in
+            if shouldOpen {
+                selectedTab = .storage
+                updater.pendingOpenUpdateTab = false
+            }
         }
         .sheet(item: $enrollingSpeaker) { speaker in
             VoiceEnrollmentSheet(speaker: speaker, recorder: controller, transcript: transcript)

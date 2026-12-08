@@ -11,7 +11,7 @@
 
 <p>
   <code>macOS 26+ · iPhone · Apple Watch</code> &nbsp;|&nbsp;
-  <a href="https://github.com/vibeinging/A-ear/releases">最新版本 v0.1.0</a> &nbsp;|&nbsp;
+  <a href="https://github.com/vibeinging/A-ear/releases">查看最新版本</a> &nbsp;|&nbsp;
   <code>100% 仅存本机</code> &nbsp;|&nbsp;
   <a href="LICENSE">MIT 免费开源</a>
 </p>
