@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>A-ear</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_aear._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>A-ear 用相机扫描 Mac 设置页的配对二维码，建立本地局域网加密连接。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>A-ear 通过局域网发现同 Wi-Fi 下的 Mac，Mac 在线时将录音直接发给 Mac 离线处理，不上传云端。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A-ear 用麦克风录制语音，用于本机离线转写和总结。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>A-ear 用系统自带的语音识别在本机把手表和手机录音转成文字。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+</dict>
+</plist>

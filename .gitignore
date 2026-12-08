@@ -1,0 +1,25 @@
+.DS_Store
+build/
+.build/
+dist/
+derivedData/
+xcuserdata/
+*.xcuserdatad/
+.swiftpm/
+A-ear.xcodeproj/
+
+# Local tools & internal scratch directories
+.mimosa/
+.v2c/
+.video_agent/
+.zcode/
+docs/
+skills/
+
+# Local maintainer signing/notarization overrides
+scripts/.env.local
+*.local.yml
+
+# Ensure SwiftPM Sources/ is tracked even if global gitignore ignores lowercase `sources`
+!Sources/
+!Sources/**

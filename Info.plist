@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>A-ear</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>AearUpdateRepository</key>
+	<string>vibeinging/A-ear</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>A-ear 在你开启「同时录制电脑系统声音」或检测到腾讯会议、飞书会议时，采集电脑播放的对方声音用于本机转写。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_aear._tcp</string>
+	</array>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>A-ear 读取本机日历中的会议标题与参会人，自动标注时间轴上的会议名称并提供说话人快捷选项，不上云。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>A-ear 通过局域网接收来自你 iPhone 与 Apple Watch 的录音块，全在本机处理，不上传云端。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A-ear 在你开启录音时录下周围的声音，用于本机转写和总结。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>A-ear 用系统自带的语音识别在本机把录音转成文字。</string>
+</dict>
+</plist>

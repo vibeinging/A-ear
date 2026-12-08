@@ -1,0 +1,702 @@
+import Foundation
+
+/// The index of recordings, briefs and settings, in one SQLite file on the internal disk.
+/// Every method is safe to call from any thread; the connection serialises them.
+public final class Store: @unchecked Sendable {
+    public let url: URL
+    let db: SQLiteDatabase
+
+    /// Idempotent, so new tables are added by appending statements here.
+    private static let schema = [
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        """
+        CREATE TABLE IF NOT EXISTS chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            startMS INTEGER NOT NULL,
+            durationMS INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            filePath TEXT NOT NULL,
+            byteCount INTEGER NOT NULL DEFAULT 0,
+            deviceName TEXT NOT NULL DEFAULT '',
+            droppedFrames INTEGER NOT NULL DEFAULT 0,
+            audioState TEXT NOT NULL DEFAULT 'kept',
+            origin TEXT NOT NULL DEFAULT 'recorded'
+        )
+        """,
+        "CREATE UNIQUE INDEX IF NOT EXISTS chunks_path ON chunks(filePath)",
+        "CREATE INDEX IF NOT EXISTS chunks_day ON chunks(day, startMS)",
+        "CREATE INDEX IF NOT EXISTS chunks_audio ON chunks(audioState, startMS)",
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timeMS INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            message TEXT NOT NULL DEFAULT ''
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS events_time ON events(timeMS)",
+        """
+        CREATE TABLE IF NOT EXISTS transcripts (
+            chunkID INTEGER PRIMARY KEY,
+            state TEXT NOT NULL,
+            engine TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            elapsedMS INTEGER NOT NULL DEFAULT 0,
+            finishedMS INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chunkID INTEGER NOT NULL,
+            startMS INTEGER NOT NULL,
+            endMS INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            text TEXT NOT NULL,
+            speakerID TEXT,
+            speakerLabel TEXT,
+            mergedIntoID INTEGER,
+            mergedSources TEXT,
+            refinedText TEXT,
+            refinedModel TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS segments_chunk ON segments(chunkID)",
+        "CREATE INDEX IF NOT EXISTS segments_day ON segments(day, startMS)",
+        """
+        CREATE TABLE IF NOT EXISTS speakers (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            isSelf INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'manual',
+            updatedMS INTEGER NOT NULL
+        )
+        """,
+        // One voiceprint per sentence (Float32 little-endian), and which model made it.
+        """
+        CREATE TABLE IF NOT EXISTS segment_voiceprints (
+            segmentID INTEGER PRIMARY KEY,
+            vector BLOB NOT NULL,
+            speechMS INTEGER NOT NULL,
+            model TEXT NOT NULL
+        )
+        """,
+        // Sentences the user confirmed as (or as not) a speaker: the voice samples matching uses.
+        """
+        CREATE TABLE IF NOT EXISTS speaker_samples (
+            speakerID TEXT NOT NULL,
+            segmentID INTEGER NOT NULL,
+            negative INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (speakerID, segmentID)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS speaker_samples_segment ON speaker_samples(segmentID)",
+        // Voiceprints recorded directly by the user (e.g. "录制我的声音"), independent of transcript segments.
+        """
+        CREATE TABLE IF NOT EXISTS speaker_enrollments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            speakerID TEXT NOT NULL,
+            vector BLOB NOT NULL,
+            speechMS INTEGER NOT NULL,
+            model TEXT NOT NULL,
+            createdMS INTEGER NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS speaker_enrollments_speaker ON speaker_enrollments(speakerID)",
+        // User-authored quick notes & meeting annotations anchored to wall-clock timestamps.
+        """
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            createdMS INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            text TEXT NOT NULL,
+            conversationStartMS INTEGER
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS notes_day ON notes(day, createdMS)",
+        """
+        CREATE TABLE IF NOT EXISTS conversation_summaries (
+            day TEXT NOT NULL,
+            conversationStartMS INTEGER NOT NULL,
+            conversationEndMS INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            keyPointsJSON TEXT NOT NULL,
+            actionItemsJSON TEXT NOT NULL,
+            model TEXT NOT NULL,
+            updatedMS INTEGER NOT NULL,
+            PRIMARY KEY (day, conversationStartMS)
+        )
+        """,
+    ]
+
+    private static let chunkColumns = "id, startMS, durationMS, day, filePath, byteCount, deviceName, droppedFrames, audioState, origin"
+
+    public init(url: URL) throws {
+        self.url = url
+        try StorageLayout.ensureDirectory(url.deletingLastPathComponent())
+        db = try SQLiteDatabase(url: url)
+        for statement in Self.schema {
+            try db.execute(statement)
+        }
+        try migrate()
+    }
+
+    /// Adds columns introduced after the initial schema to existing databases.
+    private func migrate() throws {
+        let segmentCols = Set(try db.query("PRAGMA table_info(segments)", []) { $0.text(1) })
+        if !segmentCols.contains("speakerID") {
+            try db.execute("ALTER TABLE segments ADD COLUMN speakerID TEXT")
+        }
+        if !segmentCols.contains("speakerLabel") {
+            try db.execute("ALTER TABLE segments ADD COLUMN speakerLabel TEXT")
+        }
+        if !segmentCols.contains("speakerSource") {
+            try db.execute("ALTER TABLE segments ADD COLUMN speakerSource TEXT")
+        }
+        if !segmentCols.contains("speakerScore") {
+            try db.execute("ALTER TABLE segments ADD COLUMN speakerScore REAL")
+        }
+        if !segmentCols.contains("mergedIntoID") {
+            try db.execute("ALTER TABLE segments ADD COLUMN mergedIntoID INTEGER")
+        }
+        if !segmentCols.contains("mergedSources") {
+            try db.execute("ALTER TABLE segments ADD COLUMN mergedSources TEXT")
+        }
+        if !segmentCols.contains("refinedText") {
+            try db.execute("ALTER TABLE segments ADD COLUMN refinedText TEXT")
+        }
+        if !segmentCols.contains("refinedModel") {
+            try db.execute("ALTER TABLE segments ADD COLUMN refinedModel TEXT")
+        }
+        try db.execute("CREATE INDEX IF NOT EXISTS segments_merged ON segments(mergedIntoID)")
+    }
+
+    public convenience init() throws {
+        try self.init(url: StorageLayout.databaseURL)
+    }
+
+    // MARK: - Chunks
+
+    /// Adds a chunk and gives it its id.
+    public func insertChunk(_ record: inout ChunkRecord) throws {
+        record.filePath = Self.key(record.filePath)
+        try db.execute(
+            "INSERT INTO chunks (startMS, durationMS, day, filePath, byteCount, deviceName, droppedFrames, audioState, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [.integer(record.startMS), .integer(record.durationMS), .text(record.day), .text(record.filePath),
+             .integer(record.byteCount), .text(record.deviceName), .integer(record.droppedFrames),
+             .text(record.audioState.rawValue), .text(record.origin.rawValue)]
+        )
+        record.id = db.lastInsertRowID
+    }
+
+    public func updateChunk(_ record: ChunkRecord) throws {
+        var record = record
+        record.filePath = Self.key(record.filePath)
+        try db.execute(
+            "UPDATE chunks SET startMS = ?, durationMS = ?, day = ?, filePath = ?, byteCount = ?, deviceName = ?, droppedFrames = ?, audioState = ?, origin = ? WHERE id = ?",
+            [.integer(record.startMS), .integer(record.durationMS), .text(record.day), .text(record.filePath),
+             .integer(record.byteCount), .text(record.deviceName), .integer(record.droppedFrames),
+             .text(record.audioState.rawValue), .text(record.origin.rawValue), .integer(record.id)]
+        )
+    }
+
+    public func chunk(id: Int64) throws -> ChunkRecord? {
+        try db.query("SELECT \(Self.chunkColumns) FROM chunks WHERE id = ?", [.integer(id)], Self.read).first
+    }
+
+    public func chunk(atPath path: String) throws -> ChunkRecord? {
+        try db.query("SELECT \(Self.chunkColumns) FROM chunks WHERE filePath = ?", [.text(Self.key(path))], Self.read).first
+    }
+
+    /// One spelling per file: the same folder can be listed as `/var/…` and `/private/var/…`.
+    private static func key(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
+    /// All chunks of a day, whatever became of their audio, oldest first.
+    public func chunks(onDay day: String) throws -> [ChunkRecord] {
+        try db.query("SELECT \(Self.chunkColumns) FROM chunks WHERE day = ? ORDER BY startMS", [.text(day)], Self.read)
+    }
+
+    /// Chunks whose audio is in the given state, oldest first.
+    public func chunks(withAudio state: AudioState, limit: Int? = nil) throws -> [ChunkRecord] {
+        var sql = "SELECT \(Self.chunkColumns) FROM chunks WHERE audioState = ? ORDER BY startMS"
+        if let limit { sql += " LIMIT \(max(0, limit))" }
+        return try db.query(sql, [.text(state.rawValue)], Self.read)
+    }
+
+    /// Total recorded time of a day in milliseconds, including chunks whose audio is gone.
+    public func recordedMS(onDay day: String) throws -> Int64 {
+        let rows = try db.query("SELECT COALESCE(SUM(durationMS), 0) FROM chunks WHERE day = ?", [.text(day)]) { $0.integer(0) }
+        return rows.first ?? 0
+    }
+
+    /// Total covered recording time of a day in milliseconds, merging overlapping intervals
+    /// across simultaneous devices (Mac + Watch/iPhone).
+    public func coveredRecordedMS(onDay day: String) throws -> Int64 {
+        TranscriptMerger.mergedDurationMS(of: try chunks(onDay: day))
+    }
+
+    public func chunkCount() throws -> Int {
+        let rows = try db.query("SELECT COUNT(*) FROM chunks", []) { $0.integer(0) }
+        return Int(rows.first ?? 0)
+    }
+
+    private static func read(_ s: SQLiteStatement) -> ChunkRecord {
+        ChunkRecord(
+            id: s.integer(0),
+            startMS: s.integer(1),
+            durationMS: s.integer(2),
+            day: s.text(3),
+            filePath: s.text(4),
+            byteCount: s.integer(5),
+            deviceName: s.text(6),
+            droppedFrames: s.integer(7),
+            audioState: AudioState(rawValue: s.text(8)) ?? .kept,
+            origin: ChunkOrigin(rawValue: s.text(9)) ?? .recorded
+        )
+    }
+
+    // MARK: - Events
+
+    public func addEvent(_ kind: EventKind, _ message: String = "", at timeMS: Int64? = nil) throws {
+        try db.execute(
+            "INSERT INTO events (timeMS, kind, message) VALUES (?, ?, ?)",
+            [.integer(timeMS ?? DayTime.nowMS()), .text(kind.rawValue), .text(message)]
+        )
+    }
+
+    /// The newest events first.
+    public func events(limit: Int = 200) throws -> [EventRecord] {
+        try db.query("SELECT id, timeMS, kind, message FROM events ORDER BY id DESC LIMIT \(max(0, limit))", []) { s in
+            EventRecord(id: s.integer(0), timeMS: s.integer(1), kind: EventKind(rawValue: s.text(2)) ?? .error, message: s.text(3))
+        }
+    }
+
+    // MARK: - Transcripts
+
+    static let segmentColumns = "id, chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel"
+
+    /// Stores how a chunk's transcription ended, together with its sentences. An earlier
+    /// attempt at the same chunk is replaced.
+    public func recordTranscript(_ transcript: TranscriptRecord, segments: [SegmentRecord]) throws {
+        try db.transaction {
+            // Unfold any rows previously merged into sentences of the chunk being replaced.
+            try db.execute(
+                "UPDATE segments SET mergedIntoID = NULL, mergedSources = NULL WHERE mergedIntoID IN (SELECT id FROM segments WHERE chunkID = ?)",
+                [.integer(transcript.chunkID)]
+            )
+            // A chunk transcribed again gets new sentences; their old voiceprints and samples go.
+            try db.execute("DELETE FROM segment_voiceprints WHERE segmentID IN (SELECT id FROM segments WHERE chunkID = ?)", [.integer(transcript.chunkID)])
+            try db.execute("DELETE FROM speaker_samples WHERE segmentID IN (SELECT id FROM segments WHERE chunkID = ?)", [.integer(transcript.chunkID)])
+            try db.execute("DELETE FROM segments WHERE chunkID = ?", [.integer(transcript.chunkID)])
+            try db.execute(
+                "INSERT OR REPLACE INTO transcripts (chunkID, state, engine, error, elapsedMS, finishedMS) VALUES (?, ?, ?, ?, ?, ?)",
+                [.integer(transcript.chunkID), .text(transcript.state.rawValue), .text(transcript.engine),
+                 .text(transcript.error), .integer(transcript.elapsedMS), .integer(transcript.finishedMS)]
+            )
+            for segment in segments {
+                try db.execute(
+                    "INSERT INTO segments (chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [.integer(segment.chunkID), .integer(segment.startMS), .integer(segment.endMS),
+                     .text(segment.day), .text(segment.text),
+                     segment.speakerID.map(SQLValue.text) ?? .null,
+                     segment.speakerLabel.map(SQLValue.text) ?? .null,
+                     segment.speakerSource.map { SQLValue.text($0.rawValue) } ?? .null,
+                     segment.speakerScore.map(SQLValue.real) ?? .null,
+                     segment.mergedIntoID.map(SQLValue.integer) ?? .null,
+                     segment.mergedSources.map(SQLValue.text) ?? .null,
+                     segment.refinedText.map(SQLValue.text) ?? .null,
+                     segment.refinedModel.map(SQLValue.text) ?? .null]
+                )
+            }
+        }
+    }
+
+    /// Stores provisional live-transcription segments before the offline queue runs.
+    /// Leaves `transcripts` untouched so `chunksAwaitingTranscription()` still refines the chunk.
+    public func saveDraftSegments(_ segments: [SegmentRecord], forChunkID chunkID: Int64) throws {
+        guard !segments.isEmpty else { return }
+        try db.transaction {
+            let existing = try db.query("SELECT 1 FROM transcripts WHERE chunkID = ? LIMIT 1", [.integer(chunkID)]) { _ in 1 }
+            guard existing.isEmpty else { return }
+            try db.execute("DELETE FROM segments WHERE chunkID = ?", [.integer(chunkID)])
+            for segment in segments {
+                try db.execute(
+                    "INSERT INTO segments (chunkID, startMS, endMS, day, text, speakerID, speakerLabel, speakerSource, speakerScore, mergedIntoID, mergedSources, refinedText, refinedModel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [.integer(chunkID), .integer(segment.startMS), .integer(segment.endMS),
+                     .text(segment.day), .text(segment.text),
+                     segment.speakerID.map(SQLValue.text) ?? .null,
+                     segment.speakerLabel.map(SQLValue.text) ?? .null,
+                     segment.speakerSource.map { SQLValue.text($0.rawValue) } ?? .null,
+                     segment.speakerScore.map(SQLValue.real) ?? .null,
+                     segment.mergedIntoID.map(SQLValue.integer) ?? .null,
+                     segment.mergedSources.map(SQLValue.text) ?? .null,
+                     segment.refinedText.map(SQLValue.text) ?? .null,
+                     segment.refinedModel.map(SQLValue.text) ?? .null]
+                )
+            }
+        }
+    }
+
+    public func latestFailedTranscriptError() throws -> String? {
+        try db.query(
+            "SELECT error FROM transcripts WHERE state = 'failed' AND error != '' ORDER BY finishedMS DESC LIMIT 1",
+            []
+        ) { $0.text(0) }.first
+    }
+
+    public func transcript(chunkID: Int64) throws -> TranscriptRecord? {
+        try db.query("SELECT chunkID, state, engine, error, elapsedMS, finishedMS FROM transcripts WHERE chunkID = ?", [.integer(chunkID)]) {
+            Self.readTranscript($0)
+        }.first
+    }
+
+    /// The transcription state of each of these chunks that has one.
+    public func transcripts(chunkIDs: [Int64]) throws -> [Int64: TranscriptRecord] {
+        guard !chunkIDs.isEmpty else { return [:] }
+        let ids = chunkIDs.map(String.init).joined(separator: ",")
+        let rows = try db.query("SELECT chunkID, state, engine, error, elapsedMS, finishedMS FROM transcripts WHERE chunkID IN (\(ids))", []) {
+            Self.readTranscript($0)
+        }
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.chunkID, $0) })
+    }
+
+    /// How many chunks ended in each state.
+    public func transcriptCounts() throws -> [TranscriptState: Int] {
+        let rows: [(TranscriptState, Int)] = try db.query("SELECT state, COUNT(*) FROM transcripts GROUP BY state", []) { s in
+            (TranscriptState(rawValue: s.text(0)) ?? .failed, Int(s.integer(1)))
+        }
+        var counts: [TranscriptState: Int] = [:]
+        for (state, count) in rows { counts[state] = count }
+        return counts
+    }
+
+    /// The sentences of a day in speaking order, whichever chunk they came from.
+    public func segments(onDay day: String, includeMerged: Bool = false) throws -> [SegmentRecord] {
+        let mergedFilter = includeMerged ? "" : " AND mergedIntoID IS NULL"
+        return try db.query("SELECT \(Self.segmentColumns) FROM segments WHERE day = ?\(mergedFilter) ORDER BY startMS, id", [.text(day)], Self.readSegment)
+    }
+
+    /// The sentences of one chunk in speaking order.
+    public func segments(chunkID: Int64, includeMerged: Bool = true) throws -> [SegmentRecord] {
+        let mergedFilter = includeMerged ? "" : " AND mergedIntoID IS NULL"
+        return try db.query("SELECT \(Self.segmentColumns) FROM segments WHERE chunkID = ?\(mergedFilter) ORDER BY startMS, id", [.integer(chunkID)], Self.readSegment)
+    }
+
+    /// Sentences from other sources that were folded into `winnerID`.
+    public func segments(mergedInto winnerID: Int64) throws -> [SegmentRecord] {
+        try db.query("SELECT \(Self.segmentColumns) FROM segments WHERE mergedIntoID = ? ORDER BY startMS, id", [.integer(winnerID)], Self.readSegment)
+    }
+
+    /// Chunks whose audio is still there and that have not been transcribed, oldest first.
+    public func chunksAwaitingTranscription(limit: Int = 50) throws -> [ChunkRecord] {
+        try db.query(
+            "SELECT \(Self.chunkColumns) FROM chunks c LEFT JOIN transcripts t ON t.chunkID = c.id WHERE c.audioState = 'kept' AND t.chunkID IS NULL ORDER BY c.startMS LIMIT \(max(0, limit))",
+            [], Self.read
+        )
+    }
+
+    /// Forgets every failed attempt, so their chunks are transcribed again. Returns how many.
+    @discardableResult
+    public func retryFailedTranscripts() throws -> Int {
+        try db.execute("DELETE FROM transcripts WHERE state = 'failed'", [])
+        return db.changes
+    }
+
+    /// The chunks with audio that have not been transcribed or whose attempt failed.
+    public func chunksWithoutTranscript() throws -> Int {
+        let rows = try db.query(
+            "SELECT COUNT(*) FROM chunks c LEFT JOIN transcripts t ON t.chunkID = c.id WHERE c.audioState = 'kept' AND (t.chunkID IS NULL OR t.state = 'failed')",
+            []
+        ) { $0.integer(0) }
+        return Int(rows.first ?? 0)
+    }
+
+    /// Distinct days that have at least one transcribed sentence, newest first.
+    public func transcribedDays() throws -> [String] {
+        try db.query("SELECT DISTINCT day FROM segments WHERE mergedIntoID IS NULL ORDER BY day DESC", []) { $0.text(0) }
+    }
+
+    /// Per-day rollup across both chunks and transcribed segments, newest first.
+    public func daySummaries(limit: Int = 60) throws -> [DaySummary] {
+        let sql = """
+        WITH all_days AS (
+            SELECT day FROM chunks
+            UNION
+            SELECT day FROM segments
+        ),
+        chunk_stats AS (
+            SELECT day, COALESCE(SUM(durationMS), 0) AS recordedMS, COUNT(*) AS chunkCount
+            FROM chunks
+            GROUP BY day
+        ),
+        seg_stats AS (
+            SELECT day, COUNT(*) AS sentenceCount
+            FROM segments
+            WHERE mergedIntoID IS NULL
+            GROUP BY day
+        )
+        SELECT d.day,
+               COALESCE(c.recordedMS, 0),
+               COALESCE(c.chunkCount, 0),
+               COALESCE(s.sentenceCount, 0)
+        FROM all_days d
+        LEFT JOIN chunk_stats c ON c.day = d.day
+        LEFT JOIN seg_stats s ON s.day = d.day
+        ORDER BY d.day DESC
+        LIMIT \(max(0, limit))
+        """
+        var summaries = try db.query(sql, []) { s in
+            DaySummary(
+                day: s.text(0),
+                recordedMS: s.integer(1),
+                chunkCount: Int(s.integer(2)),
+                sentenceCount: Int(s.integer(3))
+            )
+        }
+        for i in summaries.indices where summaries[i].chunkCount > 0 {
+            summaries[i].recordedMS = try coveredRecordedMS(onDay: summaries[i].day)
+        }
+        return summaries
+    }
+
+    /// Full-text search over transcribed segments, newest first.
+    public func searchSegments(
+        query: String,
+        sinceDay: String? = nil,
+        speakerID: String? = nil,
+        limit: Int = 100
+    ) throws -> [SegmentRecord] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let escaped = trimmed
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+        var conditions = [
+            "mergedIntoID IS NULL",
+            "(text LIKE ? ESCAPE '\\' OR COALESCE(refinedText, '') LIKE ? ESCAPE '\\')",
+        ]
+        var values: [SQLValue] = [.text("%\(escaped)%"), .text("%\(escaped)%")]
+        if let sinceDay, !sinceDay.isEmpty {
+            conditions.append("day >= ?")
+            values.append(.text(sinceDay))
+        }
+        if let speakerID, !speakerID.isEmpty {
+            conditions.append("speakerID = ?")
+            values.append(.text(speakerID))
+        }
+        let sql = "SELECT \(Self.segmentColumns) FROM segments WHERE \(conditions.joined(separator: " AND ")) ORDER BY startMS DESC, id DESC LIMIT \(max(0, limit))"
+        return try db.query(sql, values, Self.readSegment)
+    }
+
+    /// Most recent `limit` sentences in speaking order (oldest of the batch first).
+    public func recentSegments(limit: Int = 5) throws -> [SegmentRecord] {
+        let rows = try db.query(
+            "SELECT \(Self.segmentColumns) FROM segments WHERE mergedIntoID IS NULL ORDER BY startMS DESC, id DESC LIMIT \(max(0, limit))",
+            [],
+            Self.readSegment
+        )
+        return rows.reversed()
+    }
+
+    /// All sentences starting at or after `sinceMS`, in speaking order.
+    public func segments(sinceMS: Int64, includeMerged: Bool = false) throws -> [SegmentRecord] {
+        let mergedFilter = includeMerged ? "" : " AND mergedIntoID IS NULL"
+        return try db.query(
+            "SELECT \(Self.segmentColumns) FROM segments WHERE startMS >= ?\(mergedFilter) ORDER BY startMS, id",
+            [.integer(sinceMS)],
+            Self.readSegment
+        )
+    }
+
+    /// Recomputes multi-source transcript merging for `day` non-destructively inside a transaction.
+    @discardableResult
+    public func reconcileOverlappingSegments(
+        onDay day: String,
+        settings: TranscriptMerger.Settings = .standard
+    ) throws -> TranscriptMerger.Plan {
+        var computedPlan = TranscriptMerger.Plan(
+            canonicalSegments: [],
+            mergedInto: [:],
+            inheritedSpeakers: [],
+            mergedSourceTiers: [:]
+        )
+        try db.transaction {
+            let allSegments = try segments(onDay: day, includeMerged: true)
+            let dayChunks = try chunks(onDay: day)
+            let plan = TranscriptMerger.plan(segments: allSegments, chunks: dayChunks, settings: settings)
+            computedPlan = plan
+
+            try db.execute("UPDATE segments SET mergedIntoID = NULL, mergedSources = NULL WHERE day = ?", [.text(day)])
+            for (foldedID, winnerID) in plan.mergedInto {
+                try db.execute(
+                    "UPDATE segments SET mergedIntoID = ? WHERE id = ?",
+                    [.integer(winnerID), .integer(foldedID)]
+                )
+            }
+            for (winnerID, tiers) in plan.mergedSourceTiers where tiers.count >= 2 {
+                try db.execute(
+                    "UPDATE segments SET mergedSources = ? WHERE id = ?",
+                    [.text(RecordingSourceTier.encodeCSV(tiers)), .integer(winnerID)]
+                )
+            }
+            for inh in plan.inheritedSpeakers {
+                try db.execute(
+                    """
+                    UPDATE segments
+                    SET speakerID = ?, speakerLabel = ?, speakerSource = ?, speakerScore = ?
+                    WHERE id = ? AND (speakerID IS NULL OR speakerSource = 'suggested')
+                    """,
+                    [
+                        inh.speakerID.map(SQLValue.text) ?? .null,
+                        inh.speakerLabel.map(SQLValue.text) ?? .null,
+                        inh.speakerSource.map { SQLValue.text($0.rawValue) } ?? .null,
+                        inh.speakerScore.map(SQLValue.real) ?? .null,
+                        .integer(inh.segmentID),
+                    ]
+                )
+            }
+        }
+        return computedPlan
+    }
+
+    /// Recomputes multi-source transcript merging across all days that have segments.
+    @discardableResult
+    public func reconcileAllOverlappingDays(settings: TranscriptMerger.Settings = .standard) throws -> Int {
+        var total = 0
+        for day in try segmentDays() {
+            total += try reconcileOverlappingSegments(onDay: day, settings: settings).foldedCount
+        }
+        return total
+    }
+
+    /// Updates the speaker assignment of one sentence (used by future local/online diarization or user edits).
+    public func updateSegmentSpeaker(
+        segmentID: Int64, speakerID: String?, speakerLabel: String?, source: LabelSource? = .manual, score: Double? = nil
+    ) throws {
+        try db.execute(
+            "UPDATE segments SET speakerID = ?, speakerLabel = ?, speakerSource = ?, speakerScore = ? WHERE id = ?",
+            [speakerID.map(SQLValue.text) ?? .null, speakerLabel.map(SQLValue.text) ?? .null,
+             (speakerID == nil ? nil : source).map { SQLValue.text($0.rawValue) } ?? .null,
+             (speakerID == nil ? nil : score).map(SQLValue.real) ?? .null,
+             .integer(segmentID)]
+        )
+    }
+
+    /// Stores or clears LLM-refined text while keeping the raw ASR `text` untouched.
+    public func updateSegmentRefinement(segmentID: Int64, refinedText: String?, model: String?) throws {
+        try db.execute(
+            "UPDATE segments SET refinedText = ?, refinedModel = ? WHERE id = ?",
+            [
+                refinedText.map(SQLValue.text) ?? .null,
+                model.map(SQLValue.text) ?? .null,
+                .integer(segmentID),
+            ]
+        )
+    }
+
+    /// Renames a speaker across the profile table and all segments assigned to that speaker.
+    public func renameSpeaker(id: String, name: String, updatedMS: Int64 = DayTime.nowMS()) throws {
+        try db.transaction {
+            try db.execute("UPDATE speakers SET name = ?, updatedMS = ? WHERE id = ?", [.text(name), .integer(updatedMS), .text(id)])
+            try db.execute("UPDATE segments SET speakerLabel = ? WHERE speakerID = ?", [.text(name), .text(id)])
+        }
+    }
+
+    public func deleteSpeaker(id: String) throws {
+        try db.transaction {
+            try db.execute("DELETE FROM speakers WHERE id = ?", [.text(id)])
+            try db.execute("DELETE FROM speaker_samples WHERE speakerID = ?", [.text(id)])
+            try db.execute("DELETE FROM speaker_enrollments WHERE speakerID = ?", [.text(id)])
+            try db.execute(
+                "UPDATE segments SET speakerID = NULL, speakerLabel = NULL, speakerSource = NULL, speakerScore = NULL WHERE speakerID = ?",
+                [.text(id)]
+            )
+        }
+    }
+
+    // MARK: - Speakers
+
+    public func upsertSpeaker(_ speaker: SpeakerRecord) throws {
+        try db.execute(
+            """
+            INSERT INTO speakers (id, name, isSelf, source, updatedMS)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET name = excluded.name, isSelf = excluded.isSelf,
+                source = excluded.source, updatedMS = excluded.updatedMS
+            """,
+            [.text(speaker.id), .text(speaker.name), .integer(speaker.isSelf ? 1 : 0),
+             .text(speaker.source.rawValue), .integer(speaker.updatedMS)]
+        )
+    }
+
+    public func speakers() throws -> [SpeakerRecord] {
+        try db.query("SELECT id, name, isSelf, source, updatedMS FROM speakers ORDER BY isSelf DESC, name", []) { s in
+            SpeakerRecord(
+                id: s.text(0),
+                name: s.text(1),
+                isSelf: s.integer(2) != 0,
+                source: SpeakerSource(rawValue: s.text(3)) ?? .manual,
+                updatedMS: s.integer(4)
+            )
+        }
+    }
+
+    private static func readTranscript(_ s: SQLiteStatement) -> TranscriptRecord {
+        TranscriptRecord(
+            chunkID: s.integer(0),
+            state: TranscriptState(rawValue: s.text(1)) ?? .failed,
+            engine: s.text(2),
+            error: s.text(3),
+            elapsedMS: s.integer(4),
+            finishedMS: s.integer(5)
+        )
+    }
+
+    static func readSegment(_ s: SQLiteStatement) -> SegmentRecord {
+        SegmentRecord(
+            id: s.integer(0),
+            chunkID: s.integer(1),
+            startMS: s.integer(2),
+            endMS: s.integer(3),
+            day: s.text(4),
+            text: s.text(5),
+            speakerID: s.isNull(6) ? nil : s.text(6),
+            speakerLabel: s.isNull(7) ? nil : s.text(7),
+            speakerSource: s.isNull(8) ? nil : LabelSource(rawValue: s.text(8)),
+            speakerScore: s.isNull(9) ? nil : s.real(9),
+            mergedIntoID: s.isNull(10) ? nil : s.integer(10),
+            mergedSources: s.isNull(11) ? nil : s.text(11),
+            refinedText: s.isNull(12) ? nil : s.text(12),
+            refinedModel: s.isNull(13) ? nil : s.text(13)
+        )
+    }
+
+    // MARK: - Settings
+
+    /// A stored value, nil when there is none or it cannot be read.
+    public func value<T: Decodable>(_ key: String, as type: T.Type = T.self) -> T? {
+        guard let json = (try? db.query("SELECT value FROM meta WHERE key = ?", [.text(key)]) { $0.text(0) })?.first else { return nil }
+        return try? JSONDecoder().decode(T.self, from: Data(json.utf8))
+    }
+
+    public func setValue<T: Encodable>(_ key: String, _ value: T) throws {
+        let data = try JSONEncoder().encode(value)
+        try db.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [.text(key), .text(String(decoding: data, as: UTF8.self))]
+        )
+    }
+
+    public func removeValue(_ key: String) throws {
+        try db.execute("DELETE FROM meta WHERE key = ?", [.text(key)])
+    }
+
+    /// Runs `body` as one transaction; nothing is kept when it throws.
+    public func transaction(_ body: () throws -> Void) throws {
+        try db.transaction(body)
+    }
+}

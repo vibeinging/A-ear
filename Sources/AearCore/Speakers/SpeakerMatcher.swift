@@ -1,0 +1,202 @@
+import Foundation
+
+/// Speaker voiceprints: L2-normalised vectors compared by cosine similarity.
+public enum Voiceprint {
+    public static func encode(_ vector: [Float]) -> Data {
+        vector.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    /// nil for an empty blob (a sentence too short to have a voiceprint).
+    public static func decode(_ data: Data) -> [Float]? {
+        guard !data.isEmpty, data.count % MemoryLayout<Float>.size == 0 else { return nil }
+        return data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    }
+
+    public static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return 0 }
+        var dot: Float = 0, na: Float = 0, nb: Float = 0
+        for index in 0..<a.count {
+            dot += a[index] * b[index]
+            na += a[index] * a[index]
+            nb += b[index] * b[index]
+        }
+        let norm = (na * nb).squareRoot()
+        return norm > 0 ? dot / norm : 0
+    }
+
+    /// Up to `limit` vectors that are as different from each other as possible (farthest-point
+    /// selection), so a speaker's samples cover the rooms and microphones they were heard in.
+    public static func diverse(_ vectors: [[Float]], limit: Int) -> [Int] {
+        guard vectors.count > limit, limit > 0 else { return Array(vectors.indices) }
+        var chosen = [vectors.count - 1]  // the newest first
+        var nearest = vectors.map { cosine($0, vectors[vectors.count - 1]) }
+        while chosen.count < limit {
+            guard let next = nearest.indices.filter({ !chosen.contains($0) }).min(by: { nearest[$0] < nearest[$1] }) else { break }
+            chosen.append(next)
+            for index in vectors.indices { nearest[index] = max(nearest[index], cosine(vectors[index], vectors[next])) }
+        }
+        return chosen.sorted()
+    }
+}
+
+/// What the voice says about who spoke a sentence.
+public enum SpeakerDecision: Equatable, Sendable {
+    case auto(speakerID: String, score: Double)
+    case suggested(speakerID: String, score: Double)
+    case unknown
+}
+
+/// Compares a sentence's voiceprint with the samples of every known speaker.
+public struct SpeakerMatcher: Sendable {
+    public struct Settings: Sendable, Equatable {
+        /// From here on, a match is labelled automatically…
+        public var autoThreshold: Float
+        /// …provided it beats the runner-up by this much.
+        public var autoMargin: Float
+        /// From here on, a match is offered as a suggestion.
+        public var suggestThreshold: Float
+        /// A speaker's score is the mean of its best `topK` samples.
+        public var topK: Int
+        /// Samples kept per speaker.
+        public var maxSamples: Int
+        /// A sentence this close to one the user said is *not* a speaker is not that speaker either.
+        public var negativeThreshold: Float
+
+        public init(
+            autoThreshold: Float = 0.70, autoMargin: Float = 0.08, suggestThreshold: Float = 0.50,
+            topK: Int = 3, maxSamples: Int = 20, negativeThreshold: Float = 0.85
+        ) {
+            self.autoThreshold = autoThreshold
+            self.autoMargin = autoMargin
+            self.suggestThreshold = suggestThreshold
+            self.topK = topK
+            self.maxSamples = maxSamples
+            self.negativeThreshold = negativeThreshold
+        }
+
+        public static let standard = Settings()
+    }
+
+    public let settings: Settings
+    private let positives: [String: [[Float]]]
+    private let negatives: [String: [(segmentID: Int64, vector: [Float])]]
+
+    public var speakerIDs: [String] { positives.keys.sorted() }
+
+    public init(samples: [SpeakerSample], settings: Settings = .standard) {
+        self.settings = settings
+        var positives: [String: [[Float]]] = [:]
+        var negatives: [String: [(Int64, [Float])]] = [:]
+        for sample in samples {
+            if sample.negative {
+                negatives[sample.speakerID, default: []].append((sample.segmentID, sample.vector))
+            } else {
+                positives[sample.speakerID, default: []].append(sample.vector)
+            }
+        }
+        self.positives = positives.mapValues { vectors in
+            Voiceprint.diverse(vectors, limit: settings.maxSamples).map { vectors[$0] }
+        }
+        self.negatives = negatives.mapValues { $0.map { (segmentID: $0.0, vector: $0.1) } }
+    }
+
+    /// Score of every speaker for one voiceprint, best first.
+    public func scores(for vector: [Float], segmentID: Int64? = nil) -> [(speakerID: String, score: Float)] {
+        var result: [(String, Float)] = []
+        for (speakerID, samples) in positives where !samples.isEmpty {
+            if let excluded = negatives[speakerID], excluded.contains(where: {
+                $0.segmentID == segmentID || Voiceprint.cosine($0.vector, vector) >= settings.negativeThreshold
+            }) {
+                continue
+            }
+            let similarities = samples.map { Voiceprint.cosine($0, vector) }.sorted(by: >)
+            let best = similarities.prefix(max(1, settings.topK))
+            result.append((speakerID, best.reduce(0, +) / Float(best.count)))
+        }
+        return result.sorted { $0.1 > $1.1 }.map { (speakerID: $0.0, score: $0.1) }
+    }
+
+    public func decide(_ vector: [Float], segmentID: Int64? = nil) -> SpeakerDecision {
+        let ranked = scores(for: vector, segmentID: segmentID)
+        guard let best = ranked.first else { return .unknown }
+        let runnerUp = ranked.dropFirst().first?.score ?? 0
+        if best.score >= settings.autoThreshold, best.score - runnerUp >= settings.autoMargin {
+            return .auto(speakerID: best.speakerID, score: Double(best.score))
+        }
+        if best.score >= settings.suggestThreshold {
+            return .suggested(speakerID: best.speakerID, score: Double(best.score))
+        }
+        return .unknown
+    }
+}
+
+/// One change to a sentence's speaker that matching wants to make.
+public struct SpeakerChange: Equatable, Sendable {
+    public var segmentID: Int64
+    public var speakerID: String?
+    public var source: LabelSource?
+    public var score: Double?
+    /// What it was before, for undo.
+    public var previous: SegmentRecord
+
+    public init(segmentID: Int64, speakerID: String?, source: LabelSource?, score: Double?, previous: SegmentRecord) {
+        self.segmentID = segmentID
+        self.speakerID = speakerID
+        self.source = source
+        self.score = score
+        self.previous = previous
+    }
+}
+
+/// Works out the automatic labels of a set of sentences. Sentences labelled by hand are never
+/// touched; automatic labels and suggestions are recomputed from scratch each time.
+public enum SpeakerPropagation {
+    /// A sentence without a voiceprint (too short) takes the speaker of its neighbours when both
+    /// sides agree and they are this close in time.
+    public static let neighbourGapMS: Int64 = 3_000
+
+    public static func plan(
+        segments: [SegmentRecord], voiceprints: [Int64: [Float]], matcher: SpeakerMatcher
+    ) -> [SpeakerChange] {
+        let ordered = segments.sorted { ($0.startMS, $0.id) < ($1.startMS, $1.id) }
+        var target: [Int64: (String?, LabelSource?, Double?)] = [:]
+
+        // First pass: what each voice says.
+        for segment in ordered where !segment.isManuallyLabelled {
+            guard let vector = voiceprints[segment.id] else { continue }
+            switch matcher.decide(vector, segmentID: segment.id) {
+            case .auto(let id, let score): target[segment.id] = (id, .auto, score)
+            case .suggested(let id, let score): target[segment.id] = (id, .suggested, score)
+            case .unknown: target[segment.id] = (nil, nil, nil)
+            }
+        }
+
+        // Second pass: short sentences between two sentences of the same speaker.
+        func speaker(of segment: SegmentRecord) -> String? {
+            if segment.isManuallyLabelled { return segment.speakerID }
+            guard let (id, source, _) = target[segment.id], source == .auto else { return nil }
+            return id
+        }
+        for (index, segment) in ordered.enumerated() where !segment.isManuallyLabelled && voiceprints[segment.id] == nil {
+            guard index > 0, index + 1 < ordered.count else { target[segment.id] = (nil, nil, nil); continue }
+            let before = ordered[index - 1], after = ordered[index + 1]
+            if segment.startMS - before.endMS <= neighbourGapMS, after.startMS - segment.endMS <= neighbourGapMS,
+               let left = speaker(of: before), left == speaker(of: after) {
+                target[segment.id] = (left, .auto, nil)
+            } else {
+                target[segment.id] = (nil, nil, nil)
+            }
+        }
+
+        var changes: [SpeakerChange] = []
+        for segment in ordered where !segment.isManuallyLabelled {
+            let (id, source, score) = target[segment.id] ?? (nil, nil, nil)
+            let unchanged = segment.speakerID == id && segment.speakerSource == source
+                && abs((segment.speakerScore ?? -1) - (score ?? -1)) < 0.005
+            if !unchanged {
+                changes.append(SpeakerChange(segmentID: segment.id, speakerID: id, source: source, score: score, previous: segment))
+            }
+        }
+        return changes
+    }
+}

@@ -1,0 +1,34 @@
+import XCTest
+@testable import AearCore
+
+final class AppSettingsTests: XCTestCase {
+    private func decode(_ json: String) -> AppSettings? {
+        try? JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+    }
+
+    func testDefaultsRoundTrip() throws {
+        let defaults = AppSettings()
+        let data = try JSONEncoder().encode(defaults)
+
+        XCTAssertEqual(decode(String(decoding: data, as: UTF8.self)), defaults)
+        XCTAssertTrue(defaults.deleteSilentAudio, "silent audio cleanup is enabled by default to avoid filling disk on empty nights/weekends")
+    }
+
+    func testSettingsFromAnEarlierBuildKeepTheirValues() {
+        let settings = decode(#"{"startAtLogin":true,"retention":{"days":7}}"#)
+
+        XCTAssertEqual(settings?.startAtLogin, true)
+        XCTAssertEqual(settings?.retention.days, 7)
+        XCTAssertEqual(settings?.deleteSilentAudio, true)
+        XCTAssertEqual(settings?.startRecordingAtLaunch, true)
+        XCTAssertNil(settings?.storageLocation)
+    }
+
+    func testOneUnreadableValueLeavesTheOthersAlone() {
+        let settings = decode(#"{"retention":"坏掉了","startRecordingAtLaunch":false,"chunkSeconds":600}"#)
+
+        XCTAssertEqual(settings?.startRecordingAtLaunch, false)
+        XCTAssertEqual(settings?.chunkSeconds, 600)
+        XCTAssertEqual(settings?.retention, RetentionPolicy(days: 30))
+    }
+}
