@@ -115,7 +115,7 @@
         </div>
 
         <div class="hero-meta-row">
-          <span>支持 macOS 26.0+（原生离线语音与系统音频回环）</span>
+          <span>支持 macOS 26.0+ · Universal 通用架构（Apple Silicon &amp; Intel）</span>
           <button type="button" id="copy-sha-btn" class="checksum-btn" title="点击复制安装包完整 SHA-256 校验值">
             <span id="sha-short">SHA-256: 810caae8ab3e…</span>
             <span>复制</span>
@@ -468,7 +468,7 @@
           <div class="pipe-step">
             <span class="pipe-num">02 · 端侧转写</span>
             <h3>macOS 26 离线识别</h3>
-            <p>语音转文字、Silero VAD 静音检测与 CAM++ 声纹匹配全部在 Apple 芯片本地运行，断网照常工作。</p>
+            <p>语音转文字、Silero VAD 静音检测与 CAM++ 声纹匹配全部在本机离线运行（Apple Silicon 享神经网络加速，同时原生兼容 Intel）。</p>
           </div>
           <div class="pipe-step">
             <span class="pipe-num">03 · 钥匙串加密</span>
@@ -528,11 +528,11 @@
 
           <details class="faq-item">
             <summary>
-              <span>需要什么 macOS 系统版本？必须买付费大模型吗？</span>
+              <span>需要什么系统版本？Intel 芯片的 Mac 支持吗？</span>
               <span class="faq-chevron" aria-hidden="true">+</span>
             </summary>
             <div class="faq-answer">
-              需要 <strong>macOS 26.0 及以上版本</strong>（深度使用了苹果新一代离线语音识别与系统音频 Tap 能力）。最核心的<strong>双轨录音、转文字、全文搜索、声纹区分和原声回听完全免费且离线可用</strong>；仅“自动总结纪要”需要大模型——既可免费连接本机 Ollama，也可填极便宜的按量 API Key，亦或直接导出给 Claude Code / Antigravity 总结。
+              安装包本身是 <strong>Universal 通用二进制（原生包含 <code>arm64</code> 与 <code>x86_64</code> 双架构）</strong>，<strong>支持所有能升级到 macOS 26.0（Tahoe）的 Intel 与 Apple Silicon 机型</strong>（注：Apple 官方仅支持 2019 款 16 寸 MBP / Mac Pro、2020 款四雷雳口 13 寸 MBP / 27 寸 iMac 升级至 macOS 26；由于 Apple Silicon 具备专用神经网络引擎 ANE，M 系列芯片离线转写速度更快）。此外，录音、离线转写、声纹与回听完全免费；仅“自动总结纪要”需连接本地免费的 Ollama 或按量 API Key。
             </div>
           </details>
 
