@@ -361,10 +361,10 @@
     <section id="companion" class="section" style="padding-top: 20px; padding-bottom: 36px;">
       <div class="container">
         <div class="companion-band">
-          <span class="eyebrow">iPhone &amp; Apple Watch 伴侣端</span>
+          <span class="eyebrow">iPhone &amp; Apple Watch 可选开源伴侣端（Xcode 自编译安装）</span>
           <h2>离开电脑去会议室面谈？抬腕续录，垂腕纯黑隐蔽</h2>
           <p class="companion-lead">
-            配套开源的 iOS 与 watchOS 伴侣应用：采用省电 16k AAC 录制，面谈时抬腕可一键打重点标记，垂腕立即进入纯黑停刷隐蔽模式；回到工位后通过局域网 TLS-PSK 加密通道自动回传汇聚至 Mac 时间轴。
+            Mac 端完全独立可用；若你常有线下外出面谈需求，可自行编译安装配套开源的 iOS 与 watchOS 伴侣端（暂未上架 App Store）：省电 16k AAC 录制、抬腕一键打标记、垂腕纯黑隐蔽停刷，回工位后经局域网 TLS-PSK 加密自动汇聚至 Mac 时间轴。
           </p>
 
           <div class="companion-grid">
@@ -383,6 +383,11 @@
                 <p>从左至右：16k AAC 低功耗待机 → 录音中一键打重点标记（与转写时间轴精准对齐）→ 垂腕纯黑停刷模式，不发光、不扰人、更省电。</p>
               </div>
             </div>
+          </div>
+
+          <div class="companion-build-bar">
+            <span><strong>安装方式说明</strong>：伴侣端未上架 App Store，克隆仓库后用 USB 连接 iPhone，通过内置脚本即可将手机端与手表端一并签名装入真机：</span>
+            <code class="companion-cmd">DEVELOPMENT_TEAM=&lt;你的TeamID&gt; scripts/ios.sh</code>
           </div>
         </div>
       </div>
@@ -543,6 +548,16 @@
             </summary>
             <div class="faq-answer">
               两种方式任选：① 平时直接开启「仅通话 / 开会时自动录」，不开线上会议时完全静默；② 开启「全天持续记忆」后，在时间轴顶部花 8 秒录一句「我的声音」，此后凡是没有你参与发言的环境对话会自动标为「旁听」，跳过自动总结与待办提取。
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>iPhone 和 Apple Watch 伴侣端在哪里下载？必须安装吗？</span>
+              <span class="faq-chevron" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              <strong>不是必须的</strong>——Mac 版完全独立可用，日常线上开会和工位面谈直接下载上方公证版 DMG 即可。iPhone 与 Apple Watch 属于可选的开源伴侣端，<strong>目前未上架 App Store，需要通过 Xcode 自签名编译安装到自己的设备</strong>（克隆仓库后连上手机执行 <code>DEVELOPMENT_TEAM=&lt;你的TeamID&gt; scripts/ios.sh</code>，或在 Xcode 中将签名团队与 Bundle ID 改为你自己的账号即可一键安装手机+手表双端）。
             </div>
           </details>
 
