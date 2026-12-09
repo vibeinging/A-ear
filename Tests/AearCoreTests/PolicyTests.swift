@@ -143,4 +143,24 @@ final class PolicyTests: AearTestCase {
         XCTAssertEqual(ByteSize.string(3 * .gibibyte), "3 GB")
         XCTAssertEqual(ByteSize.string(0), "0 B")
     }
+
+    func testNoiseSnippetClassification() {
+        func seg(_ text: String, speaker: String? = nil) -> SegmentRecord {
+            SegmentRecord(chunkID: 1, startMS: 1000, endMS: 2000, day: "2026-12-09", text: text, speakerLabel: speaker)
+        }
+
+        let tiny = Conversation(startMS: 1000, endMS: 4000, segments: [seg("我"), seg("是。"), seg("住")])
+        XCTAssertTrue(tiny.isNoiseSnippet(hasSummary: false, hasMeeting: false, hasNotes: false, isAmbientBystander: false))
+        XCTAssertFalse(tiny.isNoiseSnippet(hasSummary: true, hasMeeting: false, hasNotes: false, isAmbientBystander: false))
+        XCTAssertFalse(tiny.isNoiseSnippet(hasSummary: false, hasMeeting: true, hasNotes: false, isAmbientBystander: false))
+        XCTAssertFalse(tiny.isNoiseSnippet(hasSummary: false, hasMeeting: false, hasNotes: true, isAmbientBystander: false))
+
+        let dualCall = Conversation(startMS: 1000, endMS: 4000, segments: [seg("喂，在吗", speaker: "对方")])
+        XCTAssertTrue(dualCall.isDualTrackCall)
+        XCTAssertFalse(dualCall.isNoiseSnippet(hasSummary: false, hasMeeting: false, hasNotes: false, isAmbientBystander: true))
+
+        let longThought = Conversation(startMS: 1000, endMS: 10_000, segments: [seg("下周三前把新版本的性能压测报告发给王老师确认一下进度")])
+        XCTAssertFalse(longThought.isNoiseSnippet(hasSummary: false, hasMeeting: false, hasNotes: false, isAmbientBystander: false))
+        XCTAssertTrue(longThought.isNoiseSnippet(hasSummary: false, hasMeeting: false, hasNotes: false, isAmbientBystander: true))
+    }
 }

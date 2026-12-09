@@ -89,12 +89,14 @@ final class ChunkPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard let player else { return }
         if player.isPlaying {
             player.pause()
+            stopTimer()
         } else {
             // Resuming after a single sentence carries on through the chunk.
             pauseAtMS = nil
             isSingleSentence = false
             player.rate = playbackRate
             player.play()
+            startTimer()
         }
         isPlaying = player.isPlaying
     }
@@ -138,8 +140,7 @@ final class ChunkPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         isPlaying = false
         currentTime = 0
         duration = 0
-        timer?.invalidate()
-        timer = nil
+        stopTimer()
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -148,20 +149,29 @@ final class ChunkPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func tick() {
         guard let player else { return }
-        currentTime = player.currentTime
-        duration = player.duration
-        heardMS = chunkStartMS + Int64(player.currentTime * 1000)
-        if let pauseAtMS, heardMS >= pauseAtMS, player.isPlaying {
+        let nextTime = player.currentTime
+        if currentTime != nextTime { currentTime = nextTime }
+        let nextDuration = player.duration
+        if duration != nextDuration { duration = nextDuration }
+        let nextHeard = chunkStartMS + Int64(nextTime * 1000)
+        if heardMS != nextHeard { heardMS = nextHeard }
+        if let pauseAtMS, nextHeard >= pauseAtMS, player.isPlaying {
             player.pause()
-            isPlaying = false
+            if isPlaying { isPlaying = false }
             self.pauseAtMS = nil
+            stopTimer()
         }
-        guard let index = sentences.lastIndex(where: { $0.startMS <= heardMS }) else { return }
+        guard let index = sentences.lastIndex(where: { $0.startMS <= nextHeard }) else { return }
         if nowPlaying?.id != sentences[index].id { nowPlaying = sentences[index] }
     }
 
-    private func startTimer() {
+    private func stopTimer() {
         timer?.invalidate()
+        timer = nil
+    }
+
+    private func startTimer() {
+        stopTimer()
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }

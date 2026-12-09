@@ -2,11 +2,15 @@
   "use strict";
 
   const FALLBACK_RELEASE = {
-    version: "v0.1.2",
-    dmgName: "A-ear-0.1.2.dmg",
-    dmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.2/A-ear-0.1.2.dmg",
-    sizeText: "11.6 MB",
-    sha256: "810caae8ab3e79a8133909dcc059b74d9d4f67ddfb4ed86adb9db38b9fe7dac8"
+    version: "v0.1.3",
+    dmgName: "A-ear-0.1.3.dmg",
+    dmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg",
+    sizeText: "12.1 MB",
+    sha256: "ec6c19f0c851f999f34f3eaede916ac874eeb3bd4dcbafbb922bc89a0fb7eeb0",
+    intelDmgName: "A-ear-0.1.3-intel-x86_64.dmg",
+    intelDmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3-intel-x86_64.dmg",
+    intelSizeText: "7.2 MB",
+    intelSha256: "9f32f1758a5d1d2ff361b3e06eccd8b37262f57a2e5c1032871bf60e417df60c"
   };
 
   let activeRelease = Object.assign({}, FALLBACK_RELEASE);
@@ -20,6 +24,12 @@
     });
     document.querySelectorAll("[data-dmg-meta]").forEach(function (el) {
       el.textContent = info.version + " · " + info.sizeText;
+    });
+    document.querySelectorAll("[data-intel-download-link]").forEach(function (el) {
+      el.setAttribute("href", info.intelDmgUrl || info.dmgUrl);
+    });
+    document.querySelectorAll("[data-intel-meta]").forEach(function (el) {
+      el.textContent = "x86_64 · " + (info.intelSizeText || info.sizeText);
     });
     const shaShort = document.getElementById("sha-short");
     if (shaShort && info.sha256) {
@@ -35,22 +45,45 @@
       if (!res.ok) return;
       const data = await res.json();
       if (!data || !Array.isArray(data.assets)) return;
-      const dmg = data.assets.find(function (a) {
+
+      const dmgs = data.assets.filter(function (a) {
         return typeof a.name === "string" && a.name.toLowerCase().endsWith(".dmg");
       });
-      if (!dmg || !dmg.browser_download_url) return;
+      if (!dmgs.length) return;
 
-      const sizeMB = dmg.size ? (dmg.size / (1024 * 1024)).toFixed(1) + " MB" : FALLBACK_RELEASE.sizeText;
-      let digest = FALLBACK_RELEASE.sha256;
-      if (typeof dmg.digest === "string" && dmg.digest.startsWith("sha256:")) {
-        digest = dmg.digest.slice(7);
-      }
+      const isIntel = function (a) {
+        const lower = a.name.toLowerCase();
+        return lower.includes("intel") || lower.includes("x86_64") || lower.includes("x64");
+      };
+      const isArm = function (a) {
+        const lower = a.name.toLowerCase();
+        return lower.includes("arm64") || lower.includes("apple-silicon");
+      };
+      const universalDmg = dmgs.find(function (a) { return !isIntel(a) && !isArm(a); }) || dmgs[0];
+      const intelDmg = dmgs.find(isIntel) || universalDmg;
+
+      if (!universalDmg || !universalDmg.browser_download_url) return;
+
+      const formatSize = function (asset, fallback) {
+        return asset && asset.size ? (asset.size / (1024 * 1024)).toFixed(1) + " MB" : fallback;
+      };
+      const extractDigest = function (asset, fallback) {
+        if (asset && typeof asset.digest === "string" && asset.digest.startsWith("sha256:")) {
+          return asset.digest.slice(7);
+        }
+        return fallback;
+      };
+
       activeRelease = {
         version: data.tag_name || FALLBACK_RELEASE.version,
-        dmgName: dmg.name,
-        dmgUrl: dmg.browser_download_url,
-        sizeText: sizeMB,
-        sha256: digest
+        dmgName: universalDmg.name,
+        dmgUrl: universalDmg.browser_download_url,
+        sizeText: formatSize(universalDmg, FALLBACK_RELEASE.sizeText),
+        sha256: extractDigest(universalDmg, FALLBACK_RELEASE.sha256),
+        intelDmgName: intelDmg.name,
+        intelDmgUrl: intelDmg.browser_download_url,
+        intelSizeText: formatSize(intelDmg, FALLBACK_RELEASE.intelSizeText),
+        intelSha256: extractDigest(intelDmg, FALLBACK_RELEASE.intelSha256)
       };
       applyReleaseInfo(activeRelease);
     } catch (_) {

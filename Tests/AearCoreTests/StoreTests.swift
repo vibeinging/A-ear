@@ -136,4 +136,30 @@ final class StoreTests: AearTestCase {
         try Store(url: storeURL).insertChunk(&inserted)
         XCTAssertEqual(try Store(url: storeURL).chunk(id: inserted.id), inserted)
     }
+
+    func testReadConnectionSeesCommittedAndInTransactionReads() throws {
+        let store = try Store(url: storeURL)
+        var initial = record
+        try store.insertChunk(&initial)
+
+        let readerDone = expectation(description: "concurrent reads finish during write tx")
+        let enteredTx = DispatchSemaphore(value: 0)
+
+        try store.transaction {
+            try store.setValue("in_tx_key", "visible_inside_tx")
+            XCTAssertEqual(store.value("in_tx_key", as: String.self), "visible_inside_tx")
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                let readBack = try? store.chunk(id: initial.id)
+                XCTAssertEqual(readBack, initial)
+                XCTAssertNil(store.value("in_tx_key", as: String.self))
+                enteredTx.signal()
+                readerDone.fulfill()
+            }
+            _ = enteredTx.wait(timeout: .now() + 2)
+        }
+
+        wait(for: [readerDone], timeout: 3)
+        XCTAssertEqual(store.value("in_tx_key", as: String.self), "visible_inside_tx")
+    }
 }

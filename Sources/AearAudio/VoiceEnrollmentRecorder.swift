@@ -6,11 +6,20 @@ import Foundation
 /// Short-lived microphone recorder (e.g. 8 seconds) that captures 16 kHz mono Float32 samples
 /// for voiceprint enrollment while emitting live RMS levels.
 public final class VoiceEnrollmentRecorder: @unchecked Sendable {
+    private static let machSecondsPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        guard info.denom > 0 else { return 1e-9 }
+        return Double(info.numer) / Double(info.denom) / 1_000_000_000
+    }()
+    private static let levelIntervalTicks: UInt64 = UInt64(0.08 / machSecondsPerTick)
+
     private let lock = NSLock()
     private var source: EngineCaptureSource?
     private var converter: AVAudioConverter?
     private var samples: [Float] = []
     private var running = false
+    private var lastLevelHostTime: UInt64 = 0
 
     public var onLevel: (@Sendable (Float) -> Void)?
 
@@ -24,6 +33,7 @@ public final class VoiceEnrollmentRecorder: @unchecked Sendable {
         }
         samples.removeAll(keepingCapacity: true)
         converter = nil
+        lastLevelHostTime = 0
         running = true
         lock.unlock()
 
@@ -68,16 +78,20 @@ public final class VoiceEnrollmentRecorder: @unchecked Sendable {
     private func consume(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
 
-        // Compute RMS level in dBFS on the raw buffer for instant UI waveform feedback.
+        // Compute RMS level in dBFS on the raw buffer for instant UI waveform feedback (~12 Hz max).
         if let onLevel, let channel = buffer.floatChannelData?[0] {
-            var sum: Float = 0
-            let count = Int(buffer.frameLength)
-            for i in 0..<count {
-                let s = channel[i]
-                sum += s * s
+            let now = mach_absolute_time()
+            if lastLevelHostTime == 0 || now &- lastLevelHostTime >= Self.levelIntervalTicks {
+                lastLevelHostTime = now
+                var sum: Float = 0
+                let count = Int(buffer.frameLength)
+                for i in 0..<count {
+                    let s = channel[i]
+                    sum += s * s
+                }
+                let rms = (sum / Float(count)).squareRoot()
+                onLevel(20 * log10(max(rms, 1e-5)))
             }
-            let rms = (sum / Float(count)).squareRoot()
-            onLevel(20 * log10(max(rms, 1e-5)))
         }
 
         let target = AudioSettings.pcmFormat

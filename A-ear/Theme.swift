@@ -59,11 +59,13 @@ enum AearTheme {
     }
 }
 
-/// Clean elevated card container (crisp white in Light Mode, subtle frosted surface in Dark Mode).
+/// Clean elevated card container (crisp white in Light Mode, subtle surface in Dark Mode).
+/// Scrolling cards avoid heavy per-card drop shadows by default to keep WindowServer compositing fast.
 struct GlassCard<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     var cornerRadius: CGFloat = 14
     var padding: CGFloat = 18
+    var elevated: Bool = false
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -83,10 +85,10 @@ struct GlassCard<Content: View>: View {
                     )
             )
             .shadow(
-                color: Color.black.opacity(scheme == .dark ? 0.22 : 0.035),
-                radius: 10,
+                color: elevated ? Color.black.opacity(scheme == .dark ? 0.22 : 0.05) : .clear,
+                radius: elevated ? 10 : 0,
                 x: 0,
-                y: 2
+                y: elevated ? 2 : 0
             )
     }
 }
@@ -144,6 +146,10 @@ struct RecordingDot: View {
                 Circle()
                     .fill(AearTheme.coralAmber.opacity(0.28))
                     .frame(width: size * 2.1, height: size * 2.1)
+            } else if status == .standby {
+                Circle()
+                    .fill(AearTheme.cerulean.opacity(0.20))
+                    .frame(width: size * 2.1, height: size * 2.1)
             }
             Circle()
                 .fill(dotColor)
@@ -155,13 +161,14 @@ struct RecordingDot: View {
     private var dotColor: Color {
         switch status {
         case .recording: return AearTheme.coralAmber
+        case .standby: return AearTheme.cerulean
         case .idle: return .secondary.opacity(0.45)
         case .paused, .failed: return .orange
         }
     }
 }
 
-/// Live audio waveform bars driven by `RecorderController.levelHistory`.
+/// Live audio waveform bars rendered inside a single `Canvas`.
 struct LiveWaveformView: View {
     let levels: [Float]
     let isActive: Bool
@@ -169,18 +176,122 @@ struct LiveWaveformView: View {
     var spacing: CGFloat = 2.5
     var maxHeight: CGFloat = 22
 
+    private var totalWidth: CGFloat {
+        let count = levels.count
+        guard count > 0 else { return 0 }
+        return CGFloat(count) * barWidth + CGFloat(count - 1) * spacing
+    }
+
     var body: some View {
-        HStack(alignment: .center, spacing: spacing) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { index, level in
-                let centerWeight = 1.0 - abs(Double(index) - Double(levels.count - 1) / 2.0) / Double(max(1, levels.count))
+        Canvas { context, size in
+            let count = levels.count
+            guard count > 0 else { return }
+            let mid = Double(count - 1) / 2.0
+            let denom = Double(max(1, count))
+            for index in 0..<count {
+                let level = levels[index]
+                let centerWeight = 1.0 - abs(Double(index) - mid) / denom
                 let raw = isActive ? max(0.22, Double(level) * (0.72 + 0.55 * centerWeight)) : 0.16
-                Capsule()
-                    .fill(isActive ? AearTheme.coralAmber.opacity(0.55 + 0.45 * raw) : Color.secondary.opacity(0.28))
-                    .frame(width: barWidth, height: max(4, maxHeight * raw))
+                let barHeight = max(4, maxHeight * raw)
+                let x = CGFloat(index) * (barWidth + spacing)
+                let y = (size.height - barHeight) / 2
+                let rect = CGRect(x: x, y: y, width: barWidth, height: barHeight)
+                let color = isActive ? AearTheme.coralAmber.opacity(0.55 + 0.45 * raw) : Color.secondary.opacity(0.28)
+                context.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2), with: .color(color))
             }
         }
-        .frame(height: maxHeight)
-        .animation(.easeOut(duration: 0.12), value: levels)
+        .frame(width: totalWidth, height: maxHeight)
+    }
+}
+
+/// Observes `AudioMeterState` directly at the leaf so parent views never re-render on level ticks.
+struct ObservedLiveWaveform: View {
+    @ObservedObject var meter: AudioMeterState
+    let isActive: Bool
+    var barWidth: CGFloat = 3
+    var spacing: CGFloat = 2.5
+    var maxHeight: CGFloat = 22
+
+    var body: some View {
+        LiveWaveformView(
+            levels: meter.levelHistory,
+            isActive: isActive,
+            barWidth: barWidth,
+            spacing: spacing,
+            maxHeight: maxHeight
+        )
+        .onAppear { meter.beginObserving() }
+        .onDisappear { meter.endObserving() }
+    }
+}
+
+/// Live dual-track call banner showing real-time mic ("我") and system audio ("对方") levels
+/// rendered via single-pass `Canvas` without triggering parent view redraws.
+struct DualTrackCallMeterBanner: View {
+    @ObservedObject var meter: AudioMeterState
+    let title: String
+    let onOpenPrivacy: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "headphones")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(AearTheme.cerulean)
+                Text(title)
+                    .font(AearFont.metaMedium)
+                    .foregroundStyle(AearTheme.cerulean)
+                    .lineLimit(1)
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                trackMeter(label: "我", level: meter.currentLevel, tint: AearTheme.coralAmber)
+                trackMeter(label: "对方", level: meter.systemLevel, tint: AearTheme.cerulean)
+            }
+
+            if !meter.hasSystemAudioSignal {
+                HStack(spacing: 6) {
+                    Text("等待对方声音信号…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("检查权限", action: onOpenPrivacy)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(AearTheme.cerulean)
+                        .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(AearTheme.ceruleanSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onAppear { meter.beginObserving() }
+        .onDisappear { meter.endObserving() }
+    }
+
+    private func trackMeter(label: String, level: Float, tint: Color) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Canvas { context, size in
+                let bars = 10
+                let spacing: CGFloat = 2
+                let barW = max(1.5, (size.width - CGFloat(bars - 1) * spacing) / CGFloat(bars))
+                for i in 0..<bars {
+                    let threshold = Float(i + 1) / Float(bars)
+                    let lit = level >= threshold * 0.8
+                    let rect = CGRect(x: CGFloat(i) * (barW + spacing), y: 0, width: barW, height: size.height)
+                    context.fill(
+                        Path(roundedRect: rect, cornerRadius: size.height / 2),
+                        with: .color(lit ? tint : Color.primary.opacity(0.10))
+                    )
+                }
+            }
+            .frame(height: 6)
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -192,16 +303,20 @@ struct InputLevelMeter: View {
     private let segments = 20
 
     var body: some View {
-        HStack(spacing: 3) {
-            ForEach(0..<segments, id: \.self) { index in
+        Canvas { context, size in
+            let spacing: CGFloat = 3
+            let totalSpacing = CGFloat(segments - 1) * spacing
+            let barWidth = max(2, (size.width - totalSpacing) / CGFloat(segments))
+            for index in 0..<segments {
                 let threshold = Float(index + 1) / Float(segments)
                 let lit = isRecording && level >= threshold * 0.85
-                Capsule()
-                    .fill(lit ? barColor(for: index) : Color.primary.opacity(0.08))
-                    .frame(height: 8)
+                let x = CGFloat(index) * (barWidth + spacing)
+                let rect = CGRect(x: x, y: 0, width: barWidth, height: size.height)
+                let color = lit ? barColor(for: index) : Color.primary.opacity(0.08)
+                context.fill(Path(roundedRect: rect, cornerRadius: size.height / 2), with: .color(color))
             }
         }
-        .animation(.easeOut(duration: 0.1), value: level)
+        .frame(height: 8)
     }
 
     private func barColor(for index: Int) -> Color {

@@ -25,7 +25,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "A-ear",
-    "operatingSystem": "macOS 26.0+",
+    "operatingSystem": "macOS 14.0+",
     "applicationCategory": "ProductivityApplication",
     "license": "https://opensource.org/licenses/MIT",
     "offers": {
@@ -34,7 +34,7 @@
       "priceCurrency": "CNY"
     },
     "downloadUrl": "https://github.com/vibeinging/A-ear/releases/latest",
-    "softwareVersion": "0.1.2",
+    "softwareVersion": "0.1.3",
     "description": "自动监测微信语音、腾讯会议、飞书、钉钉、Zoom 与浏览器通话的 Mac 原生双轨录音、离线转写与会议纪要工具，100% 数据仅存本机。"
   }
   </script>
@@ -47,7 +47,7 @@
       <a href="#" class="brand-link" aria-label="A-ear 首页">
         <img src="assets/app-icon.webp" width="32" height="32" alt="A-ear 图标" />
         <span>A-ear</span>
-        <span class="version-pill" data-version-text>v0.1.2</span>
+        <span class="version-pill" data-version-text>v0.1.3</span>
       </a>
 
       <nav class="nav-links" aria-label="主导航">
@@ -66,7 +66,7 @@
           </svg>
           <span>GitHub</span>
         </a>
-        <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.2/A-ear-0.1.2.dmg" data-download-link class="btn btn-sm btn-primary">
+        <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg" data-download-link class="btn btn-sm btn-primary">
           <span>下载 Mac 版</span>
         </a>
       </div>
@@ -99,27 +99,29 @@
         </p>
 
         <div class="hero-ctas">
-          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.2/A-ear-0.1.2.dmg" data-download-link class="btn btn-hero btn-primary">
+          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg" data-download-link class="btn btn-hero btn-primary">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
               <polyline points="7 10 12 15 17 10"/>
               <line x1="12" y1="15" x2="12" y2="3"/>
             </svg>
-            <span>免费下载 Mac 安装包</span>
-            <span class="btn-submeta" data-dmg-meta>v0.1.2 · 11.6 MB</span>
+            <span>下载通用安装包</span>
+            <span class="btn-submeta" data-dmg-meta>v0.1.3 · 12.1 MB</span>
           </a>
 
-          <a href="https://github.com/vibeinging/A-ear" target="_blank" rel="noopener" class="btn btn-hero btn-glass">
-            <span>查看开源代码与构建说明</span>
+          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3-intel-x86_64.dmg" data-intel-download-link class="btn btn-hero btn-glass">
+            <span>Intel 芯片专享版</span>
+            <span class="btn-submeta" data-intel-meta>x86_64 · 7.2 MB</span>
           </a>
         </div>
 
         <div class="hero-meta-row">
-          <span>支持 macOS 26.0+ · Universal 通用架构（Apple Silicon &amp; Intel）</span>
-          <button type="button" id="copy-sha-btn" class="checksum-btn" title="点击复制安装包完整 SHA-256 校验值">
-            <span id="sha-short">SHA-256: 810caae8ab3e…</span>
+          <span>支持 macOS 14.0+（Sonoma / Sequoia / Tahoe）· Apple Silicon &amp; Intel 原生支持</span>
+          <button type="button" id="copy-sha-btn" class="checksum-btn" title="点击复制通用安装包完整 SHA-256 校验值">
+            <span id="sha-short">SHA-256: ec6c19f0c851…</span>
             <span>复制</span>
           </button>
+          <a href="https://github.com/vibeinging/A-ear" target="_blank" rel="noopener" style="color: var(--cerulean); font-weight: 500;">查看开源代码 →</a>
         </div>
       </div>
     </section>
@@ -149,9 +151,10 @@
               <img src="assets/mac-timeline.webp" width="1600" height="1096" alt="A-ear Mac 时间轴、说话人区分与内嵌 AI 纪要界面" />
             </div>
             <div class="stage-caption-bar">
-              <span>按对话自动聚合卡片：谁说的清清楚楚，点击右侧蓝色时间戳立刻<strong>回听当时原声</strong>。</span>
+              <span>双栏阅读器自动折叠零碎片段，右侧置顶 <strong>AI 纪要与待办</strong>，点任意句子右侧时间立刻<strong>回听当时原声</strong>。</span>
               <div class="caption-badges">
-                <span class="mini-pill pill-cerulean">原生离线转写 · 免费无限时长</span>
+                <span class="mini-pill pill-cerulean">⌘K 全局秒搜</span>
+                <span class="mini-pill pill-emerald">原生语音转写 · 免费无限时长</span>
                 <span class="mini-pill pill-coral">⌥⌘N 随时记一笔速记</span>
               </div>
             </div>
@@ -252,7 +255,7 @@
         <div class="section-header">
           <span class="eyebrow">为什么做 A-ear</span>
           <h2>告别按月付费的云端会议机器人，也不用折腾虚拟声卡</h2>
-          <p>把 macOS 26 原生系统音频回环与端侧机器学习捏合到一起，解决传统会议工具最恼人的五个痛点。</p>
+          <p>把 macOS 原生 CoreAudio 系统音频回环与端侧机器学习捏合到一起，解决传统会议工具最恼人的五个痛点。</p>
         </div>
 
         <div class="compare-wrap">
@@ -347,8 +350,8 @@
 
             <div class="channel-lane lane-voice">
               <div>
-                <div class="lane-title" style="color: #0e7059;">macOS 26 离线语音识别 + CAM++ 本机声纹</div>
-                <div class="lane-desc">全程离线完成时间轴对齐、说话人分离与旁听降噪，零云端上传</div>
+                <div class="lane-title" style="color: #0e7059;">苹果原生语音识别 + CAM++ 本机声纹</div>
+                <div class="lane-desc">支持 Apple Silicon 神经网络加速与 Intel（macOS 14+）原生适配，本地完成时间轴对齐与旁听降噪</div>
               </div>
               <span class="kbd-tag">100% 本地</span>
             </div>
@@ -472,8 +475,8 @@
           </div>
           <div class="pipe-step">
             <span class="pipe-num">02 · 端侧转写</span>
-            <h3>macOS 26 离线识别</h3>
-            <p>语音转文字、Silero VAD 静音检测与 CAM++ 声纹匹配全部在本机离线运行（Apple Silicon 享神经网络加速，同时原生兼容 Intel）。</p>
+            <h3>macOS 14+ 原生识别</h3>
+            <p>语音转文字、Silero VAD 静音检测与 CAM++ 声纹匹配均在本机运行（Apple Silicon 享神经网络加速，同时完整兼容 Intel 机型）。</p>
           </div>
           <div class="pipe-step">
             <span class="pipe-num">03 · 钥匙串加密</span>
@@ -537,7 +540,7 @@
               <span class="faq-chevron" aria-hidden="true">+</span>
             </summary>
             <div class="faq-answer">
-              安装包本身是 <strong>Universal 通用二进制（原生包含 <code>arm64</code> 与 <code>x86_64</code> 双架构）</strong>，<strong>支持所有能升级到 macOS 26.0（Tahoe）的 Intel 与 Apple Silicon 机型</strong>（注：Apple 官方仅支持 2019 款 16 寸 MBP / Mac Pro、2020 款四雷雳口 13 寸 MBP / 27 寸 iMac 升级至 macOS 26；由于 Apple Silicon 具备专用神经网络引擎 ANE，M 系列芯片离线转写速度更快）。此外，录音、离线转写、声纹与回听完全免费；仅“自动总结纪要”需连接本地免费的 Ollama 或按量 API Key。
+              <strong>全面支持 Apple Silicon（M1–M4）与 Intel（<code>x86_64</code>）全系 Mac，最低仅需 macOS 14.0（Sonoma / Sequoia / Tahoe）</strong>（注：无虚拟声卡的双轨系统音频通话录制需 macOS 14.2+）。官网与 GitHub Releases 同时提供 <strong>Universal 通用安装包（12.1 MB）</strong> 与体积更轻量的 <strong>Intel 专享安装包（7.2 MB）</strong>，应用内自动更新器也会按本机架构自动匹配对应安装包。此外，录音、本机转写、实时字幕、声纹与回听完全免费；仅“自动总结纪要”需连接本地免费的 Ollama 或按量 API Key。
             </div>
           </details>
 
@@ -580,9 +583,13 @@
         <h2>把每一场会议与承诺，安全留在你自己的 Mac 里</h2>
         <p>免费开源、Apple 官方公证、零账号登录。现在下载，下一通语音就能体验左右分轨的清爽纪要。</p>
         <div class="hero-ctas" style="margin-bottom: 0;">
-          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.2/A-ear-0.1.2.dmg" data-download-link class="btn btn-hero btn-primary">
-            <span>下载 A-ear for Mac</span>
-            <span class="btn-submeta" data-dmg-meta>v0.1.2 · 11.6 MB</span>
+          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg" data-download-link class="btn btn-hero btn-primary">
+            <span>下载通用版 for Mac</span>
+            <span class="btn-submeta" data-dmg-meta>v0.1.3 · 12.1 MB</span>
+          </a>
+          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3-intel-x86_64.dmg" data-intel-download-link class="btn btn-hero btn-glass">
+            <span>Intel 专享版</span>
+            <span class="btn-submeta" data-intel-meta>x86_64 · 7.2 MB</span>
           </a>
           <a href="https://github.com/vibeinging/A-ear/releases" target="_blank" rel="noopener" class="btn btn-hero btn-glass">
             <span>历史版本与更新日志</span>

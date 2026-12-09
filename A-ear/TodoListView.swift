@@ -4,7 +4,9 @@ import SwiftUI
 /// Dedicated Todo List workspace aggregating AI-extracted action items from conversations
 /// and user-created manual todos, with one-click audio replay and desktop floating overlay toggle.
 struct TodoListView: View {
-    @ObservedObject var transcript: TranscriptController
+    let transcript: TranscriptController
+    @ObservedObject var todoState: TodoUIState
+    var onOpenRecords: () -> Void = {}
 
     private enum Filter: String, CaseIterable {
         case open = "未完成"
@@ -15,14 +17,13 @@ struct TodoListView: View {
     @State private var filter: Filter = .open
     @State private var newTaskText = ""
     @State private var copiedNotice = false
-    @State private var hoveredID: String?
     @State private var expandedSummaryID: String?
 
     private var filteredTodos: [TodoEntry] {
         switch filter {
-        case .open: return transcript.todos.filter { !$0.isDone }
-        case .all: return transcript.todos
-        case .done: return transcript.todos.filter { $0.isDone }
+        case .open: return todoState.openTodos
+        case .all: return todoState.todos
+        case .done: return todoState.doneTodos
         }
     }
 
@@ -41,7 +42,20 @@ struct TodoListView: View {
                     ScrollView {
                         VStack(spacing: 0) {
                             ForEach(Array(filteredTodos.enumerated()), id: \.element.id) { index, item in
-                                todoRow(item)
+                                TodoListRowView(
+                                    item: item,
+                                    transcript: transcript,
+                                    isExpanded: expandedSummaryID == item.id,
+                                    onToggleSummary: {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            expandedSummaryID = (expandedSummaryID == item.id) ? nil : item.id
+                                        }
+                                    },
+                                    onJumpToConversation: { summary in
+                                        transcript.jumpToConversation(day: summary.day, conversationStartMS: summary.conversationStartMS)
+                                        onOpenRecords()
+                                    }
+                                )
                                 if index < filteredTodos.count - 1 {
                                     Divider().opacity(0.32).padding(.leading, 40)
                                 }
@@ -74,8 +88,8 @@ struct TodoListView: View {
                 HStack(spacing: 8) {
                     Text("待办清单")
                         .font(AearFont.pageTitle)
-                    if transcript.openTodoCount > 0 {
-                        Text("\(transcript.openTodoCount) 项待处理")
+                    if todoState.openCount > 0 {
+                        Text("\(todoState.openCount) 项待处理")
                             .font(AearFont.metaMedium)
                             .foregroundStyle(AearTheme.cerulean)
                             .padding(.horizontal, 8)
@@ -83,7 +97,7 @@ struct TodoListView: View {
                             .background(AearTheme.ceruleanSoft, in: Capsule())
                     }
                 }
-                Text("自动汇总 AI 从每日对话提取的待办，勾选状态与时间轴及桌面悬浮条实时同步。")
+                Text("自动汇总 AI 从每日对话提取的待办，勾选状态与记录详情及桌面悬浮条实时同步。")
                     .font(AearFont.meta)
                     .foregroundStyle(.secondary)
             }
@@ -110,22 +124,22 @@ struct TodoListView: View {
                 }
             }
             .padding(3)
-            .background(.regularMaterial, in: Capsule())
+            .background(Color.primary.opacity(0.055), in: Capsule())
             .overlay(Capsule().strokeBorder(AearTheme.glassBorder, lineWidth: 1))
 
             Button {
-                transcript.setFloatingTodoVisible(!transcript.isFloatingTodoVisible)
+                transcript.setFloatingTodoVisible(!todoState.isFloatingVisible)
             } label: {
                 Label(
-                    transcript.isFloatingTodoVisible ? "关闭桌面悬浮" : "桌面悬浮待办",
-                    systemImage: transcript.isFloatingTodoVisible ? "pin.slash" : "rectangle.topthird.inset.filled"
+                    todoState.isFloatingVisible ? "关闭桌面悬浮" : "桌面悬浮待办",
+                    systemImage: todoState.isFloatingVisible ? "pin.slash" : "rectangle.topthird.inset.filled"
                 )
                 .font(AearFont.calloutMedium)
-                .foregroundStyle(transcript.isFloatingTodoVisible ? Color.white : AearTheme.cerulean)
+                .foregroundStyle(todoState.isFloatingVisible ? Color.white : AearTheme.cerulean)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(
-                    transcript.isFloatingTodoVisible ? AearTheme.cerulean : AearTheme.ceruleanSoft,
+                    todoState.isFloatingVisible ? AearTheme.cerulean : AearTheme.ceruleanSoft,
                     in: Capsule()
                 )
             }
@@ -144,7 +158,7 @@ struct TodoListView: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(Color.primary.opacity(0.055), in: Capsule())
                     .overlay(Capsule().strokeBorder(AearTheme.glassBorder, lineWidth: 1))
             }
             .buttonStyle(.plain)
@@ -172,7 +186,7 @@ struct TodoListView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(AearTheme.glassBorder, lineWidth: 1)
@@ -186,9 +200,31 @@ struct TodoListView: View {
         newTaskText = ""
     }
 
-    private func todoRow(_ item: TodoEntry) -> some View {
-        let isHovered = hoveredID == item.id
-        return HStack(alignment: .top, spacing: 10) {
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: filter == .done ? "checkmark.seal" : "checklist")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(AearTheme.cerulean.opacity(0.65))
+            Text(filter == .open ? "目前没有未完成的待办" : "暂无待办记录")
+                .font(AearFont.bodyMedium)
+            Text("开启 AI 大模型后，每场对话结束会自动提取待办；你也可以在上方手动新增。")
+                .font(AearFont.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct TodoListRowView: View {
+    let item: TodoEntry
+    let transcript: TranscriptController
+    let isExpanded: Bool
+    let onToggleSummary: () -> Void
+    let onJumpToConversation: (ConversationSummaryRecord) -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     transcript.toggleTodo(item)
@@ -224,16 +260,12 @@ struct TodoListView: View {
                         .font(AearFont.meta)
                         .foregroundStyle(Color.primary.opacity(item.isDone ? 0.32 : 0.5))
                     if let title = item.sourceTitle, !title.isEmpty {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                expandedSummaryID = (expandedSummaryID == item.id) ? nil : item.id
-                            }
-                        } label: {
+                        Button(action: onToggleSummary) {
                             HStack(spacing: 3) {
                                 Text("· \(title)")
                                     .font(AearFont.meta)
                                     .lineLimit(1)
-                                Image(systemName: expandedSummaryID == item.id ? "chevron.up" : "chevron.down")
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                                     .font(.system(size: 8.5, weight: .semibold))
                             }
                             .foregroundStyle(AearTheme.cerulean.opacity(item.isDone ? 0.55 : 0.85))
@@ -247,7 +279,7 @@ struct TodoListView: View {
                     }
                 }
 
-                if expandedSummaryID == item.id, let summary = transcript.summary(for: item) {
+                if isExpanded, let summary = transcript.summary(for: item) {
                     VStack(alignment: .leading, spacing: 6) {
                         if !summary.summary.isEmpty {
                             Text(summary.summary)
@@ -269,6 +301,15 @@ struct TodoListView: View {
                                     }
                                 }
                             }
+                        }
+                        HStack {
+                            Spacer()
+                            Button("查看完整对话与原话") {
+                                onJumpToConversation(summary)
+                            }
+                            .font(AearFont.metaMedium)
+                            .foregroundStyle(AearTheme.cerulean)
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(10)
@@ -319,20 +360,7 @@ struct TodoListView: View {
         .background(isHovered ? Color.primary.opacity(0.035) : Color.clear)
         .contentShape(Rectangle())
         .onHover { hovering in
-            hoveredID = hovering ? item.id : (hoveredID == item.id ? nil : hoveredID)
-        }
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: filter == .done ? "checkmark.seal" : "checklist")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(AearTheme.cerulean.opacity(0.65))
-            Text(filter == .open ? "目前没有未完成的待办" : "暂无待办记录")
-                .font(AearFont.bodyMedium)
-            Text("开启 AI 大模型后，每场对话结束会自动提取待办；你也可以在上方手动新增。")
-                .font(AearFont.callout)
-                .foregroundStyle(.secondary)
+            if isHovered != hovering { isHovered = hovering }
         }
     }
 }

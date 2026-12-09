@@ -42,7 +42,7 @@ func usage() {
     models [--locale zh-CN] [--json]       语言包状态
     record --seconds 20 [--out DIR] [--chunk-seconds 300] [--json]
            [--from FILE [--speed 1]]      不用麦克风，把一个音频文件当输入设备回放（0 = 不限速）
-    transcribe <file>... [--locale zh-CN] [--engine speech|dictation] [--timeout 900] [--json] [--verbose]
+    transcribe <file>... [--locale zh-CN] [--engine speech|dictation|sf] [--timeout 900] [--json] [--verbose]
                        [--detector off|low|medium|high] [--no-skip] [--no-filter]
                           [--input auto|int16File|floatFile|convertedBuffers]  诊断用：换一种喂音频的方式
     authorize                              请求麦克风和语音识别授权并显示结果
@@ -106,6 +106,7 @@ func printStatus(_ status: SpeechStatus) {
     for (title, support, formats) in [
         ("SpeechTranscriber", status.speechTranscriber, status.speechTranscriberFormats),
         ("DictationTranscriber", status.dictationTranscriber, status.dictationTranscriberFormats),
+        ("SFSpeechRecognizer", status.sfSpeechRecognizer, []),
     ] {
         print("\(status.locale) \(title)：支持 \(yes(support.supported)) · 已安装 \(yes(support.installed)) · 语言包 \(support.assetStatus) · 待下载 \(yes(support.needsDownload))")
         if !formats.isEmpty { print("  兼容格式：\(formats.joined(separator: "，"))") }
@@ -176,8 +177,13 @@ func setup() async -> Int32 {
 }
 
 extension SpeechStatus {
-    var needsSetup: Bool { !speechTranscriber.installed || !dictationTranscriber.installed }
-    var isReady: Bool { speechTranscriber.installed || dictationTranscriber.installed }
+    var needsSetup: Bool {
+        (speechTranscriber.supported && speechTranscriber.needsDownload)
+            || (dictationTranscriber.supported && dictationTranscriber.needsDownload)
+    }
+    var isReady: Bool {
+        speechTranscriber.installed || dictationTranscriber.installed || sfSpeechRecognizer.installed
+    }
 }
 
 func models() async -> Int32 {
@@ -329,7 +335,14 @@ func transcribe() async -> Int32 {
         usage()
         return 2
     }
-    let kind = arguments.value("--engine").flatMap { SpeechEngineKind(rawValue: $0 == "speech" ? "speechTranscriber" : $0 == "dictation" ? "dictationTranscriber" : $0) }
+    let kind = arguments.value("--engine").flatMap { raw -> SpeechEngineKind? in
+        switch raw.lowercased() {
+        case "speech": return .speechTranscriber
+        case "dictation": return .dictationTranscriber
+        case "sf", "sfspeech": return .sfSpeechRecognizer
+        default: return SpeechEngineKind(rawValue: raw)
+        }
+    }
     var engine = SpeechEngine(locale: locale, kind: kind, timeoutSeconds: Double(arguments.value("--timeout") ?? "900") ?? 900)
     if let mode = arguments.value("--input").flatMap(SpeechEngine.InputMode.init(rawValue:)) {
         engine.inputMode = mode

@@ -37,7 +37,7 @@ public enum MeetingApp: String, Codable, Equatable, Sendable, CaseIterable {
         }
     }
 
-    static func match(bundleID: String, executablePath: String) -> MeetingApp? {
+    public static func match(bundleID: String, executablePath: String) -> MeetingApp? {
         let bid = bundleID.lowercased()
         let path = executablePath.lowercased()
         if bid.hasPrefix("com.tencent.meeting") || bid.hasPrefix("com.tencent.wemeet")
@@ -49,7 +49,7 @@ public enum MeetingApp: String, Codable, Equatable, Sendable, CaseIterable {
             || path.contains("/lark.app/") || path.contains("/feishu.app/") {
             return .feishu
         }
-        if bid.hasPrefix("com.tencent.xinwechat") || path.contains("/wechat.app/") {
+        if bid.hasPrefix("com.tencent.xinwechat") || bid.contains("wechat") || path.contains("/wechat.app/") {
             return .weChat
         }
         if bid.hasPrefix("com.tencent.weworkmac") || path.contains("/wework.app/") || path.contains("企业微信.app/") {
@@ -187,18 +187,20 @@ public final class MeetingDetector: @unchecked Sendable {
         var fallbackCallObjects: [AudioObjectID] = []
 
         for obj in objects {
+            // Check microphone activity FIRST before touching bundle IDs, proc_pidpath, or string matching.
+            // When idle (>95% of polls), this skips ~95% of syscalls and allocations.
+            guard isProcessRunningInput(obj) else { continue }
             let pid = processPID(obj)
             if pid == myPID { continue }
             let bundleID = processBundleID(obj)
             let path = pid > 0 ? executablePath(for: pid) : ""
-            let runningIn = isProcessRunningInput(obj)
 
             if let app = MeetingApp.match(bundleID: bundleID, executablePath: path) {
                 processesByApp[app, default: []].append(obj)
-                if activeApp == nil, runningIn {
+                if activeApp == nil {
                     activeApp = app
                 }
-            } else if runningIn, isProcessRunningOutput(obj) {
+            } else if isProcessRunningOutput(obj) {
                 fallbackCallObjects.append(obj)
             }
         }

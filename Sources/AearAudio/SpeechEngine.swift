@@ -8,11 +8,13 @@ import AearCore
 public enum SpeechEngineKind: String, Codable, Sendable, CaseIterable {
     case speechTranscriber
     case dictationTranscriber
+    case sfSpeechRecognizer
 
     public var displayName: String {
         switch self {
         case .speechTranscriber: return "SpeechTranscriber"
         case .dictationTranscriber: return "DictationTranscriber"
+        case .sfSpeechRecognizer: return "SFSpeechRecognizer"
         }
     }
 }
@@ -69,6 +71,7 @@ public struct SpeechStatus: Codable, Sendable, Equatable {
     public var speechTranscriberAvailable: Bool
     public var speechTranscriber: LocaleSupport
     public var dictationTranscriber: LocaleSupport
+    public var sfSpeechRecognizer: LocaleSupport = LocaleSupport(supported: false, installed: false, assetStatus: "unavailable", needsDownload: false)
     public var speechTranscriberFormats: [String]
     public var dictationTranscriberFormats: [String]
     public var reservedLocales: [String]
@@ -87,8 +90,12 @@ public struct SpeechEngine: Sendable {
         case auto, int16File, floatFile, convertedBuffers
     }
 
+    public enum DetectorSensitivity: String, Codable, Sendable {
+        case low, medium, high
+    }
+
     public var locale: Locale
-    /// nil picks SpeechTranscriber and falls back to DictationTranscriber.
+    /// nil picks SpeechTranscriber and falls back to DictationTranscriber / SFSpeechRecognizer.
     public var kind: SpeechEngineKind?
     public var timeoutSeconds: Double
     public var inputMode: InputMode = .auto
@@ -99,7 +106,7 @@ public struct SpeechEngine: Sendable {
     /// Run the system speech detector next to the recogniser; nil leaves it out. Off by default:
     /// on macOS 26.5 it reports as installed but delivers no results when fed a file, so the
     /// energy analysis decides alone. `aearctl transcribe --detector low` tries it again.
-    public var detectorSensitivity: SpeechDetector.SensitivityLevel? = nil
+    public var detectorSensitivity: DetectorSensitivity? = nil
     /// Drop sentences that do not sit on speech or that the recogniser is unsure of.
     public var filtersNoise = true
     /// Use on-device CoreML Silero VAD (via FluidAudio) to distinguish human voice from
@@ -114,55 +121,107 @@ public struct SpeechEngine: Sendable {
         self.timeoutSeconds = timeoutSeconds
     }
 
+    /// Resolves an `SFSpeechRecognizer` matching `locale` (used on macOS 14–15 and Intel Macs).
+    public static func makeSFSpeechRecognizer(for locale: Locale) -> SFSpeechRecognizer? {
+        if let direct = SFSpeechRecognizer(locale: locale) {
+            return direct
+        }
+        let supported = SFSpeechRecognizer.supportedLocales()
+        let targetLang = locale.language.languageCode?.identifier.lowercased()
+        let targetRegion = locale.region?.identifier.lowercased()
+        if let targetLang, let targetRegion,
+           let exact = supported.first(where: {
+               $0.language.languageCode?.identifier.lowercased() == targetLang
+               && $0.region?.identifier.lowercased() == targetRegion
+           }),
+           let rec = SFSpeechRecognizer(locale: exact) {
+            return rec
+        }
+        if let targetLang,
+           let fallback = supported.first(where: { $0.language.languageCode?.identifier.lowercased() == targetLang }),
+           let rec = SFSpeechRecognizer(locale: fallback) {
+            return rec
+        }
+        return nil
+    }
+
     public static func status(for locale: Locale) async -> SpeechStatus {
         var speech = LocaleSupport(supported: false, installed: false, assetStatus: "unavailable", needsDownload: false)
         var dictation = speech
+        var sfSpeech = speech
         var speechFormats: [String] = []
         var dictationFormats: [String] = []
+        var speechAvailable = false
+        var reserved: [String] = []
 
-        if let module = await speechModule(locale) {
-            speech.supported = true
-            speech.assetStatus = name(of: await AssetInventory.status(forModules: [module]))
-            speech.installed = speech.assetStatus == "installed"
-            speech.needsDownload = await installationPending(module)
-            let formats = await module.availableCompatibleAudioFormats
-            speechFormats = describe(formats)
+        if let recognizer = makeSFSpeechRecognizer(for: locale) {
+            sfSpeech.supported = true
+            sfSpeech.installed = true
+            sfSpeech.assetStatus = recognizer.supportsOnDeviceRecognition ? "installed (on-device)" : "installed"
+            sfSpeech.needsDownload = false
         }
-        if let module = await dictationModule(locale) {
-            dictation.supported = true
-            dictation.assetStatus = name(of: await AssetInventory.status(forModules: [module]))
-            dictation.installed = dictation.assetStatus == "installed"
-            dictation.needsDownload = await installationPending(module)
-            let formats = await module.availableCompatibleAudioFormats
-            dictationFormats = describe(formats)
+
+        if #available(macOS 26.0, *) {
+            speechAvailable = SpeechTranscriber.isAvailable
+            if let module = await speechModule(locale) {
+                speech.supported = true
+                speech.assetStatus = name(of: await AssetInventory.status(forModules: [module]))
+                speech.installed = speech.assetStatus == "installed"
+                speech.needsDownload = await installationPending(module)
+                let formats = await module.availableCompatibleAudioFormats
+                speechFormats = describe(formats)
+            }
+            if let module = await dictationModule(locale) {
+                dictation.supported = true
+                dictation.assetStatus = name(of: await AssetInventory.status(forModules: [module]))
+                dictation.installed = dictation.assetStatus == "installed"
+                dictation.needsDownload = await installationPending(module)
+                let formats = await module.availableCompatibleAudioFormats
+                dictationFormats = describe(formats)
+            }
+            reserved = await AssetInventory.reservedLocales.map(\.identifier)
         }
-        let reserved = await AssetInventory.reservedLocales
+
         return SpeechStatus(
             locale: locale.identifier,
-            speechTranscriberAvailable: SpeechTranscriber.isAvailable,
+            speechTranscriberAvailable: speechAvailable,
             speechTranscriber: speech,
             dictationTranscriber: dictation,
+            sfSpeechRecognizer: sfSpeech,
             speechTranscriberFormats: speechFormats,
             dictationTranscriberFormats: dictationFormats,
-            reservedLocales: reserved.map(\.identifier)
+            reservedLocales: reserved
         )
     }
 
     /// Downloads and installs the on-device models for `locale`, reporting progress 0…1.
     public static func installAssets(for locale: Locale, progress: (@Sendable (Double) -> Void)? = nil) async throws {
-        guard SpeechTranscriber.isAvailable, await SpeechTranscriber.supportedLocale(equivalentTo: locale) != nil else {
-            throw SpeechEngineError.localeNotSupported(locale.identifier)
+        if #available(macOS 26.0, *) {
+            var modules: [any SpeechModule] = []
+            if let speech = await speechModule(locale) {
+                modules.append(speech)
+            }
+            if let dictation = await dictationModule(locale) {
+                modules.append(dictation)
+            }
+            if !modules.isEmpty {
+                _ = try? await AssetInventory.reserve(locale: locale)
+                if let request = try await AssetInventory.assetInstallationRequest(supporting: modules) {
+                    let observation = request.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
+                        progress?(p.fractionCompleted)
+                    }
+                    defer { observation.invalidate() }
+                    try await request.downloadAndInstall()
+                }
+                progress?(1.0)
+                return
+            }
         }
-        let transcriber = SpeechTranscriber(locale: locale, preset: speechPreset)
-        _ = try await AssetInventory.reserve(locale: locale)
-        var modules: [any SpeechModule] = [transcriber]
-        if let fallback = await dictationModule(locale) { modules.append(fallback) }
-        guard let request = try await AssetInventory.assetInstallationRequest(supporting: modules) else { return }
-        let observation = request.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
-            progress?(p.fractionCompleted)
+        if makeSFSpeechRecognizer(for: locale) != nil {
+            progress?(1.0)
+            return
         }
-        defer { observation.invalidate() }
-        try await request.downloadAndInstall()
+        throw SpeechEngineError.localeNotSupported(locale.identifier)
     }
 
     public func transcribe(fileURL: URL) async throws -> FileTranscription {
@@ -279,7 +338,6 @@ public struct SpeechEngine: Sendable {
 
     private func transcribeSingleChannel(fileURL: URL) async throws -> FileTranscription {
         let startedAt = Date()
-        let (engine, module) = try await resolvedModule()
         let audioFile: AVAudioFile
         do {
             switch inputMode {
@@ -307,10 +365,11 @@ public struct SpeechEngine: Sendable {
                                   Double(activity.speechMS) / 1000, activity.pauses.count))
         }
 
+        let reportEngine = await defaultReportEngine()
         if skipsSilentChunks, !activity.hasCandidateSpeech {
             if verbose { details.append("没有高出底噪的声音，未调用识别器") }
             return FileTranscription(
-                engine: engine, localeIdentifier: locale.identifier, durationMS: durationMS,
+                engine: reportEngine, localeIdentifier: locale.identifier, durationMS: durationMS,
                 elapsedMS: Int64(Date().timeIntervalSince(startedAt) * 1000), segments: [], pauses: [],
                 speech: [], skippedRecognition: true, details: details
             )
@@ -329,7 +388,7 @@ public struct SpeechEngine: Sendable {
                 if skipsSilentChunks, spans.isEmpty {
                     if verbose { details.append("Silero VAD 未检测到人声（环境声/敲击），跳过识别器") }
                     return FileTranscription(
-                        engine: engine, localeIdentifier: locale.identifier, durationMS: durationMS,
+                        engine: reportEngine, localeIdentifier: locale.identifier, durationMS: durationMS,
                         elapsedMS: Int64(Date().timeIntervalSince(startedAt) * 1000), segments: [], pauses: [],
                         speech: [], skippedRecognition: true, details: details
                     )
@@ -337,17 +396,414 @@ public struct SpeechEngine: Sendable {
             }
         }
 
-        let compatible = await module.availableCompatibleAudioFormats
-        // Only the diagnosis mode converts; normal operation feeds the file directly.
-        let convert = inputMode == .convertedBuffers
-        let target = Self.preferredFormat(in: compatible, sampleRate: audioFile.processingFormat.sampleRate).flatMap {
-            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: $0.sampleRate, channels: 1, interleaved: false)
+        if kind == .sfSpeechRecognizer {
+            return try await transcribeWithSFSpeech(
+                fileURL: fileURL, audioFile: audioFile, durationMS: durationMS,
+                activity: activity, neuralSpeech: neuralSpeech, startedAt: startedAt, details: details
+            )
         }
 
-        let run = try await recognize(module, audioFile: audioFile, convert: convert, target: target, details: &details)
-        var transcription = finish(run, engine: engine, durationMS: durationMS, activity: activity, neuralSpeech: neuralSpeech, details: details)
-        transcription.elapsedMS = Int64(Date().timeIntervalSince(startedAt) * 1000)
-        return transcription
+        if #available(macOS 26.0, *) {
+            do {
+                let (engine, module) = try await resolvedModule()
+                let compatible = await module.availableCompatibleAudioFormats
+                // Only the diagnosis mode converts; normal operation feeds the file directly.
+                let convert = inputMode == .convertedBuffers
+                let target = Self.preferredFormat(in: compatible, sampleRate: audioFile.processingFormat.sampleRate).flatMap {
+                    AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: $0.sampleRate, channels: 1, interleaved: false)
+                }
+
+                let run = try await recognize(module, audioFile: audioFile, convert: convert, target: target, details: &details)
+                var transcription = finish(run, engine: engine, durationMS: durationMS, activity: activity, neuralSpeech: neuralSpeech, details: details)
+                transcription.elapsedMS = Int64(Date().timeIntervalSince(startedAt) * 1000)
+                return transcription
+            } catch {
+                // On Intel Macs or systems without AssetInventory models installed, fall back automatically
+                // to SFSpeechRecognizer when the caller did not pin a modern engine.
+                if kind == nil, Self.makeSFSpeechRecognizer(for: locale) != nil {
+                    if verbose { details.append("SpeechAnalyzer 不可用（\(error.localizedDescription)），回退 SFSpeechRecognizer") }
+                    return try await transcribeWithSFSpeech(
+                        fileURL: fileURL, audioFile: audioFile, durationMS: durationMS,
+                        activity: activity, neuralSpeech: neuralSpeech, startedAt: startedAt, details: details
+                    )
+                }
+                throw error
+            }
+        }
+
+        if kind == .speechTranscriber || kind == .dictationTranscriber {
+            throw SpeechEngineError.transcriberUnavailable
+        }
+        return try await transcribeWithSFSpeech(
+            fileURL: fileURL, audioFile: audioFile, durationMS: durationMS,
+            activity: activity, neuralSpeech: neuralSpeech, startedAt: startedAt, details: details
+        )
+    }
+
+    private func defaultReportEngine() async -> SpeechEngineKind {
+        if let kind { return kind }
+        if #available(macOS 26.0, *) {
+            if let (engine, _) = try? await resolvedModule() {
+                return engine
+            }
+        }
+        return .sfSpeechRecognizer
+    }
+
+    // MARK: - SFSpeechRecognizer Fallback (macOS 14–15 & Intel x86_64)
+
+    /// Transcribes a mono audio file with `SFSpeechRecognizer`, slicing speech windows to <=45s
+    /// so long 5-minute chunks never hit Apple's ~60s recognition limit.
+    private func transcribeWithSFSpeech(
+        fileURL: URL,
+        audioFile: AVAudioFile,
+        durationMS: Int64,
+        activity: ActivityReport,
+        neuralSpeech: [SpeechSpan]?,
+        startedAt: Date,
+        details initial: [String]
+    ) async throws -> FileTranscription {
+        guard let recognizer = Self.makeSFSpeechRecognizer(for: locale) else {
+            throw SpeechEngineError.localeNotSupported(locale.identifier)
+        }
+        var details = initial
+        let baseSpeech = neuralSpeech ?? activity.speech
+        let windows = Self.buildSFSpeechWindows(
+            speech: baseSpeech,
+            pauses: activity.pauses,
+            durationMS: durationMS,
+            skipsSilent: skipsSilentChunks
+        )
+        if verbose {
+            details.append("SFSpeechRecognizer（onDevice=\(recognizer.supportsOnDeviceRecognition)）：共 \(windows.count) 个分段窗口")
+        }
+
+        var candidates: [SpeechGate.Candidate] = []
+        var seen: Set<TranscribedSegment> = []
+
+        for window in windows {
+            let directFile = windows.count == 1 && window.startMS == 0 && window.endMS >= durationMS - 500 && durationMS <= 48_000
+            let targetURL: URL
+            var tempURL: URL?
+            if directFile {
+                targetURL = fileURL
+            } else {
+                guard let sliced = try Self.writeSlice(from: audioFile, startMS: window.startMS, endMS: window.endMS) else {
+                    continue
+                }
+                targetURL = sliced
+                tempURL = sliced
+            }
+            defer {
+                if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
+            }
+
+            let offsetMS: Int64 = directFile ? 0 : window.startMS
+            let sliceResult = try await recognizeSFSpeechSlice(
+                recognizer: recognizer,
+                url: targetURL,
+                offsetMS: offsetMS,
+                details: &details
+            )
+            guard !sliceResult.pieces.isEmpty else { continue }
+
+            let windowEndMS = max(window.endMS, sliceResult.pieces.last?.endMS ?? window.endMS)
+            let inside = activity.pauses.filter { $0.endMS > window.startMS && $0.startMS < windowEndMS }
+            for segment in TranscriptText.sentences(from: sliceResult.pieces, endMS: windowEndMS, pauses: inside) {
+                guard seen.insert(segment).inserted else { continue }
+                let own = sliceResult.confidences.filter { $0.startMS >= segment.startMS && $0.startMS < segment.endMS }.map(\.value)
+                let mean = own.isEmpty ? nil : own.reduce(0, +) / Double(own.count)
+                candidates.append(SpeechGate.Candidate(segment: segment, confidence: mean))
+            }
+        }
+
+        var segments: [TranscribedSegment] = []
+        var dropped = 0
+        for candidate in candidates {
+            if !filtersNoise || SpeechGate.keep(candidate, speech: baseSpeech, settings: gate) {
+                segments.append(candidate.segment)
+            } else {
+                dropped += 1
+                if verbose {
+                    let confidence = candidate.confidence.map { String(format: "%.2f", $0) } ?? "无"
+                    let overlap = VoiceActivity.overlapMS(baseSpeech, start: candidate.segment.startMS, end: candidate.segment.endMS)
+                    details.append("丢弃 [\(candidate.segment.startMS)–\(candidate.segment.endMS)] 置信度 \(confidence) 语音重叠 \(overlap) ms：\(candidate.segment.text)")
+                }
+            }
+        }
+        segments.sort { $0.startMS < $1.startMS }
+
+        return FileTranscription(
+            engine: .sfSpeechRecognizer,
+            localeIdentifier: locale.identifier,
+            durationMS: durationMS,
+            elapsedMS: Int64(Date().timeIntervalSince(startedAt) * 1000),
+            segments: segments,
+            pauses: activity.pauses,
+            speech: baseSpeech,
+            skippedRecognition: false,
+            droppedSegments: dropped,
+            details: details
+        )
+    }
+
+    private struct SFSpeechSliceResult {
+        var pieces: [TimedPiece]
+        var confidences: [(startMS: Int64, value: Double)]
+    }
+
+    private func recognizeSFSpeechSlice(
+        recognizer: SFSpeechRecognizer,
+        url: URL,
+        offsetMS: Int64,
+        details: inout [String]
+    ) async throws -> SFSpeechSliceResult {
+        let preferOnDevice = recognizer.supportsOnDeviceRecognition
+        do {
+            return try await runOneSFSpeechRequest(
+                recognizer: recognizer,
+                url: url,
+                offsetMS: offsetMS,
+                requiresOnDevice: preferOnDevice
+            )
+        } catch {
+            if Self.isSFSpeechNoSpeechError(error) {
+                return SFSpeechSliceResult(pieces: [], confidences: [])
+            }
+            if preferOnDevice {
+                if verbose {
+                    details.append("SFSpeech 离线识别失败（\(error.localizedDescription)），回退系统服务识别")
+                }
+                do {
+                    return try await runOneSFSpeechRequest(
+                        recognizer: recognizer,
+                        url: url,
+                        offsetMS: offsetMS,
+                        requiresOnDevice: false
+                    )
+                } catch {
+                    if Self.isSFSpeechNoSpeechError(error) {
+                        return SFSpeechSliceResult(pieces: [], confidences: [])
+                    }
+                    throw SpeechEngineError.analysisFailed(error.localizedDescription)
+                }
+            }
+            throw SpeechEngineError.analysisFailed(error.localizedDescription)
+        }
+    }
+
+    private func runOneSFSpeechRequest(
+        recognizer: SFSpeechRecognizer,
+        url: URL,
+        offsetMS: Int64,
+        requiresOnDevice: Bool
+    ) async throws -> SFSpeechSliceResult {
+        let request = SFSpeechURLRecognitionRequest(url: url)
+        request.shouldReportPartialResults = false
+        request.addsPunctuation = true
+        request.requiresOnDeviceRecognition = requiresOnDevice
+
+        let windowTimeout = min(max(timeoutSeconds, 15), 75)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            var taskRef: SFSpeechRecognitionTask?
+            var timeoutTask: Task<Void, Never>?
+
+            func finish(_ result: Result<SFSpeechSliceResult, Error>) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                let t = timeoutTask
+                timeoutTask = nil
+                let recTask = taskRef
+                taskRef = nil
+                lock.unlock()
+                t?.cancel()
+                if case .failure = result {
+                    recTask?.cancel()
+                }
+                continuation.resume(with: result)
+            }
+
+            let recognitionTask = recognizer.recognitionTask(with: request) { result, error in
+                if let error {
+                    finish(.failure(error))
+                    return
+                }
+                guard let result, result.isFinal else { return }
+                let parsed = Self.extractSFSpeechPieces(from: result.bestTranscription, offsetMS: offsetMS)
+                finish(.success(parsed))
+            }
+
+            lock.lock()
+            if resumed {
+                lock.unlock()
+                recognitionTask.cancel()
+                return
+            }
+            taskRef = recognitionTask
+            timeoutTask = Task {
+                try? await Task.sleep(nanoseconds: UInt64(windowTimeout * 1_000_000_000))
+                finish(.failure(SpeechEngineError.timedOut))
+            }
+            lock.unlock()
+        }
+    }
+
+    private static func isSFSpeechNoSpeechError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == "kAFAssistantErrorDomain", ns.code == 1110 {
+            return true
+        }
+        return ns.localizedDescription.lowercased().contains("no speech detected")
+    }
+
+    private static func extractSFSpeechPieces(from transcription: SFTranscription, offsetMS: Int64) -> SFSpeechSliceResult {
+        let formatted = transcription.formattedString
+        let nsFormatted = formatted as NSString
+        let segments = transcription.segments
+        guard !segments.isEmpty else {
+            let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return SFSpeechSliceResult(pieces: [], confidences: []) }
+            return SFSpeechSliceResult(pieces: [TimedPiece(text: trimmed, startMS: offsetMS, endMS: offsetMS + 500)], confidences: [])
+        }
+
+        var pieces: [TimedPiece] = []
+        var confidences: [(startMS: Int64, value: Double)] = []
+        let totalLen = nsFormatted.length
+
+        for idx in 0..<segments.count {
+            let seg = segments[idx]
+            let segStart = max(0, offsetMS + Int64((seg.timestamp * 1000).rounded()))
+            let durMS = max(Int64((seg.duration * 1000).rounded()), 1)
+            let segEnd = segStart + durMS
+
+            // Include any trailing punctuation between this segment and the next segment from `formattedString`.
+            var text = seg.substring
+            let range = seg.substringRange
+            if range.location != NSNotFound, range.location >= 0, range.location + range.length <= totalLen {
+                let startLoc = idx == 0 ? 0 : range.location
+                let endLoc: Int
+                if idx + 1 < segments.count,
+                   segments[idx + 1].substringRange.location != NSNotFound,
+                   segments[idx + 1].substringRange.location >= range.location + range.length,
+                   segments[idx + 1].substringRange.location <= totalLen {
+                    endLoc = segments[idx + 1].substringRange.location
+                } else if idx + 1 == segments.count {
+                    endLoc = totalLen
+                } else {
+                    endLoc = range.location + range.length
+                }
+                if endLoc > startLoc {
+                    text = nsFormatted.substring(with: NSRange(location: startLoc, length: endLoc - startLoc))
+                }
+            }
+
+            if !text.isEmpty {
+                pieces.append(TimedPiece(text: text, startMS: segStart, endMS: segEnd))
+                // SFTranscriptionSegment.confidence == 0.0 means confidence is unavailable (not 0%).
+                if seg.confidence > 0, !TranscriptText.spokenText(text).isEmpty {
+                    confidences.append((segStart, Double(seg.confidence)))
+                }
+            }
+        }
+        return SFSpeechSliceResult(pieces: pieces, confidences: confidences)
+    }
+
+    public static func buildSFSpeechWindows(
+        speech: [SpeechSpan],
+        pauses: [PauseSpan],
+        durationMS: Int64,
+        skipsSilent: Bool,
+        maxWindowMS: Int64 = 45_000
+    ) -> [(startMS: Int64, endMS: Int64)] {
+        guard durationMS > 0 else { return [] }
+        let sorted = speech.filter { $0.endMS > $0.startMS }.sorted { $0.startMS < $1.startMS }
+        var merged: [(startMS: Int64, endMS: Int64)] = []
+        if sorted.isEmpty {
+            if skipsSilent { return [] }
+            merged = [(0, durationMS)]
+        } else {
+            for span in sorted {
+                let paddedStart = max(0, span.startMS - 300)
+                let paddedEnd = min(durationMS, span.endMS + 400)
+                if let last = merged.last, paddedStart <= last.endMS + 1500 {
+                    merged[merged.count - 1].endMS = max(last.endMS, paddedEnd)
+                } else {
+                    merged.append((paddedStart, paddedEnd))
+                }
+            }
+        }
+
+        var result: [(startMS: Int64, endMS: Int64)] = []
+        for win in merged {
+            var cursor = win.startMS
+            while win.endMS - cursor > maxWindowMS {
+                let targetMax = cursor + maxWindowMS
+                let preferredMin = cursor + min(15_000, maxWindowMS / 2)
+                let splitPoint: Int64
+                if let pause = pauses.last(where: {
+                    let mid = ($0.startMS + $0.endMS) / 2
+                    return mid >= preferredMin && mid <= targetMax
+                }) {
+                    splitPoint = (pause.startMS + pause.endMS) / 2
+                } else {
+                    splitPoint = targetMax
+                }
+                if splitPoint > cursor {
+                    result.append((cursor, splitPoint))
+                    cursor = splitPoint
+                } else {
+                    break
+                }
+            }
+            if win.endMS > cursor {
+                result.append((cursor, win.endMS))
+            }
+        }
+        return result
+    }
+
+    private static func writeSlice(from audioFile: AVAudioFile, startMS: Int64, endMS: Int64) throws -> URL? {
+        let sampleRate = audioFile.processingFormat.sampleRate
+        guard sampleRate > 0, endMS > startMS else { return nil }
+        let startFrame = max(0, min(audioFile.length, AVAudioFramePosition(Double(startMS) / 1000.0 * sampleRate)))
+        let endFrame = max(startFrame, min(audioFile.length, AVAudioFramePosition(Double(endMS) / 1000.0 * sampleRate)))
+        var remaining = endFrame - startFrame
+        guard remaining > 0 else { return nil }
+
+        let monoSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        let sliceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aear-sf-\(UUID().uuidString.prefix(8)).caf")
+        let outFile = try AVAudioFile(forWriting: sliceURL, settings: monoSettings, commonFormat: .pcmFormatFloat32, interleaved: false)
+
+        audioFile.framePosition = startFrame
+        let batch: AVAudioFrameCount = 16384
+        guard let buf = AVAudioPCMBuffer(pcmFormat: audioFile.processingFormat, frameCapacity: batch) else {
+            return nil
+        }
+        while remaining > 0 {
+            let toRead = AVAudioFrameCount(min(Int64(batch), remaining))
+            buf.frameLength = 0
+            try audioFile.read(into: buf, frameCount: toRead)
+            if buf.frameLength == 0 { break }
+            try outFile.write(from: buf)
+            remaining -= Int64(buf.frameLength)
+        }
+        audioFile.framePosition = 0
+        return sliceURL
     }
 
     /// System speech-recognition permission; `request` triggers the system prompt when undetermined.
@@ -384,12 +840,22 @@ public struct SpeechEngine: Sendable {
         var finalizedAtMS: Int64?
     }
 
+    @available(macOS 26.0, *)
+    private static func mapSensitivity(_ level: DetectorSensitivity) -> SpeechDetector.SensitivityLevel {
+        switch level {
+        case .low: return .low
+        case .medium: return .medium
+        case .high: return .high
+        }
+    }
+
     /// Runs the recogniser, with the speech detector when it is wanted. A detector that cannot
     /// run here (missing asset, older system) costs a retry without it, never the chunk.
+    @available(macOS 26.0, *)
     private func recognize(_ module: any SpeechModule, audioFile: AVAudioFile, convert: Bool, target: AVAudioFormat?,
                            details: inout [String]) async throws -> RecognitionRun {
         if let sensitivity = detectorSensitivity {
-            let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: sensitivity), reportResults: true)
+            let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: Self.mapSensitivity(sensitivity)), reportResults: true)
             do {
                 return try await Self.run(module, detector: detector, audioFile: audioFile, convert: convert, target: target)
             } catch {
@@ -400,6 +866,7 @@ public struct SpeechEngine: Sendable {
         return try await Self.run(module, detector: nil, audioFile: audioFile, convert: convert, target: target)
     }
 
+    @available(macOS 26.0, *)
     private static func run(_ module: any SpeechModule, detector: SpeechDetector?, audioFile: AVAudioFile, convert: Bool,
                             target: AVAudioFormat?) async throws -> RecognitionRun {
         switch module {
@@ -413,6 +880,7 @@ public struct SpeechEngine: Sendable {
     }
 
     /// The first module that supports the locale and has its model installed, checked once.
+    @available(macOS 26.0, *)
     private func resolvedModule() async throws -> (SpeechEngineKind, any SpeechModule) {
         let order: [SpeechEngineKind] = kind.map { [$0] } ?? [.speechTranscriber, .dictationTranscriber]
         var supported = false
@@ -426,25 +894,30 @@ public struct SpeechEngine: Sendable {
     }
 
     /// SpeechTranscriber when it exists and supports the locale, otherwise nil.
+    @available(macOS 26.0, *)
     private static func speechModule(_ locale: Locale) async -> SpeechTranscriber? {
         guard SpeechTranscriber.isAvailable, await SpeechTranscriber.supportedLocale(equivalentTo: locale) != nil else { return nil }
         return SpeechTranscriber(locale: locale, preset: speechPreset)
     }
 
+    @available(macOS 26.0, *)
     private static func dictationModule(_ locale: Locale) async -> DictationTranscriber? {
         guard await DictationTranscriber.supportedLocale(equivalentTo: locale) != nil else { return nil }
         return DictationTranscriber(locale: locale, contentHints: [.farField], transcriptionOptions: [.punctuation],
                                     reportingOptions: [], attributeOptions: [.audioTimeRange, .transcriptionConfidence])
     }
 
+    @available(macOS 26.0, *)
     private static func module(_ kind: SpeechEngineKind, locale: Locale) async -> (any SpeechModule)? {
         switch kind {
         case .speechTranscriber: return await speechModule(locale)
         case .dictationTranscriber: return await dictationModule(locale)
+        case .sfSpeechRecognizer: return nil
         }
     }
 
     /// True when the system has a download ready for these modules.
+    @available(macOS 26.0, *)
     private static func installationPending(_ module: any SpeechModule) async -> Bool {
         do {
             return try await AssetInventory.assetInstallationRequest(supporting: [module]) != nil
@@ -453,6 +926,7 @@ public struct SpeechEngine: Sendable {
         }
     }
 
+    @available(macOS 26.0, *)
     private static func name(of status: AssetInventory.Status) -> String {
         switch status {
         case .unsupported: return "unsupported"
@@ -484,6 +958,7 @@ public struct SpeechEngine: Sendable {
     }
 
     /// Feeds the file to the analyzer and returns once every result has been delivered.
+    @available(macOS 26.0, *)
     private static func analyze<Module: SpeechModule>(_ module: Module, detector: SpeechDetector?, audioFile: AVAudioFile,
                                                       convert: Bool, target: AVAudioFormat?) async throws -> RecognitionRun
     where Module.Result: PhraseResult {
@@ -563,6 +1038,7 @@ public struct SpeechEngine: Sendable {
         return RecognitionRun(results: box.items, detected: detected)
     }
 
+    @available(macOS 26.0, *)
     private static func settle(_ analyzer: SpeechAnalyzer, last: CMTime?) async throws {
         guard let last else {
             await analyzer.cancelAndFinishNow()
@@ -576,6 +1052,7 @@ public struct SpeechEngine: Sendable {
     }
 
     /// Re-reads the file in a format the module accepts. Only needed for audio not recorded by A-ear.
+    @available(macOS 26.0, *)
     private static func convertedInputs(from audioFile: AVAudioFile, to target: AVAudioFormat?) throws -> AsyncStream<AnalyzerInput> {
         guard let target, let converter = AVAudioConverter(from: audioFile.processingFormat, to: target) else {
             throw SpeechEngineError.analysisFailed("没有可用的音频格式转换")
@@ -619,12 +1096,16 @@ public struct SpeechEngine: Sendable {
         }
     }
 
-    private static let speechPreset = SpeechTranscriber.Preset(
-        transcriptionOptions: [],
-        reportingOptions: [],
-        attributeOptions: [.audioTimeRange, .transcriptionConfidence]
-    )
+    @available(macOS 26.0, *)
+    private static var speechPreset: SpeechTranscriber.Preset {
+        SpeechTranscriber.Preset(
+            transcriptionOptions: [],
+            reportingOptions: [],
+            attributeOptions: [.audioTimeRange, .transcriptionConfidence]
+        )
+    }
 
+    @available(macOS 26.0, *)
     private func finish(_ run: RecognitionRun, engine: SpeechEngineKind, durationMS: Int64, activity: ActivityReport,
                         neuralSpeech: [SpeechSpan]?, details initial: [String]) -> FileTranscription {
         var details = initial
@@ -731,11 +1212,14 @@ public struct SpeechEngine: Sendable {
 }
 
 /// What both transcribers' results have in common.
+@available(macOS 26.0, *)
 protocol PhraseResult: SpeechModuleResult {
     var text: AttributedString { get }
 }
 
+@available(macOS 26.0, *)
 extension SpeechTranscriber.Result: PhraseResult {}
+@available(macOS 26.0, *)
 extension DictationTranscriber.Result: PhraseResult {}
 
 /// Collects results on a background task while the analyzer runs.

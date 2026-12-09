@@ -90,7 +90,15 @@ public final class AudioRecorder: @unchecked Sendable {
     private var lastCaptureMS: Int64 = 0
     private var running = false
     private var directory: URL
-    private var levelCounter = 0
+    private static let machSecondsPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        guard info.denom > 0 else { return 1e-9 }
+        return Double(info.numer) / Double(info.denom) / 1_000_000_000
+    }()
+    private static let levelIntervalTicks: UInt64 = UInt64(0.125 / machSecondsPerTick)
+
+    private var lastLevelHostTime: UInt64 = 0
 
     private let backlogLimitFrames: Int64
 
@@ -112,6 +120,8 @@ public final class AudioRecorder: @unchecked Sendable {
     public var onEvent: (@Sendable (RecorderEvent) -> Void)?
     /// RMS level in dBFS, several times a second, on the audio thread.
     public var onLevel: (@Sendable (Float) -> Void)?
+    /// Latest system audio peak (0...1) and whether non-zero samples have arrived, emitted at <= 8 Hz.
+    public var onSystemLevel: (@Sendable (_ peak: Float, _ hasSignal: Bool) -> Void)?
     /// Converted 16 kHz mono Float32 PCM buffer, delivered on the writer queue for live ASR.
     /// The buffer is reused after the callback returns; consumers must copy before returning.
     public var onLivePCM: (@Sendable (AVAudioPCMBuffer) -> Void)?
@@ -179,6 +189,7 @@ public final class AudioRecorder: @unchecked Sendable {
             throw AudioRecorderError.alreadyRunning
         }
         running = true
+        lastLevelHostTime = 0
         self.source = source
         lock.unlock()
 
@@ -214,7 +225,9 @@ public final class AudioRecorder: @unchecked Sendable {
     }
 
     /// Stops capture, writes out everything queued and seals the last chunk.
-    public func stop() {
+    /// Set `waitForCompression` to `false` when callers (e.g. interactive mode switches) want
+    /// immediate return after sealing while AAC compression finishes on `finalizeQueue`.
+    public func stop(waitForCompression: Bool = true) {
         lock.lock()
         let wasRunning = running
         let activeSource = source
@@ -231,8 +244,10 @@ public final class AudioRecorder: @unchecked Sendable {
             }
             sealChunk()
         }
-        // Everything that was captured is compressed and reported once this returns.
-        finalizeQueue.sync {}
+        // Everything that was captured is compressed and reported once this returns when requested.
+        if waitForCompression {
+            finalizeQueue.sync {}
+        }
         onEvent?(.stopped)
     }
 
@@ -268,19 +283,24 @@ public final class AudioRecorder: @unchecked Sendable {
     private func wallTimeMS(for time: AVAudioTime) -> Int64 {
         let now = Date()
         guard time.hostTime != 0 else { return Int64(now.timeIntervalSince1970 * 1000) }
-        var info = mach_timebase_info_data_t()
-        mach_timebase_info(&info)
-        let elapsed = Double(mach_absolute_time() &- time.hostTime) * Double(info.numer) / Double(info.denom) / 1_000_000_000
+        let elapsed = Double(mach_absolute_time() &- time.hostTime) * Self.machSecondsPerTick
         return Int64((now.timeIntervalSince1970 - elapsed) * 1000)
     }
 
     /// Works for Int16/Int32 devices as well as Float32 ones; the meter used to stay at zero
     /// for integer input, which looked exactly like a microphone that hears nothing.
     private func reportLevel(_ buffer: AVAudioPCMBuffer) {
-        guard let onLevel, buffer.frameLength > 0 else { return }
-        levelCounter &+= 1
-        guard levelCounter % 2 == 0, let level = PCM.levelDB(of: buffer) else { return }
-        onLevel(max(level, -100))
+        guard buffer.frameLength > 0, (onLevel != nil || onSystemLevel != nil) else { return }
+        let now = mach_absolute_time()
+        if lastLevelHostTime != 0, now &- lastLevelHostTime < Self.levelIntervalTicks { return }
+        lastLevelHostTime = now
+        if let onLevel, let level = PCM.levelDB(of: buffer) {
+            onLevel(max(level, -100))
+        }
+        if let onSystemLevel, systemAudioMixer.isActive {
+            let sample = systemAudioMixer.consumeRecentPeak()
+            onSystemLevel(sample.peak, sample.hasNonZero)
+        }
     }
 
     private func copyForQueue(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
@@ -365,13 +385,18 @@ public final class AudioRecorder: @unchecked Sendable {
         }
         onLivePCM?(monoView)
 
+        let desiredChannels: AVAudioChannelCount = sysActive ? 2 : 1
+        if let currentWriter = writer, currentWriter.channels != desiredChannels {
+            sealChunk()
+        }
+
         if writer == nil {
             // With no directory to write to, the audio is dropped until storage asks to stop.
             guard let folder = folderForChunk(at: item.startMS) else {
                 _ = cutPoint(in: monoView, framesWritten: 0, allowCut: false)
                 return
             }
-            beginChunk(at: item.startMS, in: folder)
+            beginChunk(at: item.startMS, in: folder, channels: desiredChannels)
         }
 
         // Build the buffer matching the open writer's channel layout (2-ch dual-track or 1-ch mono).
@@ -393,7 +418,7 @@ public final class AudioRecorder: @unchecked Sendable {
         sealChunk()
         let startMS = item.startMS + Int64(split) * 1000 / Int64(AudioSettings.sampleRate)
         guard let folder = folderForChunk(at: startMS) else { return }
-        beginChunk(at: startMS, in: folder)
+        beginChunk(at: startMS, in: folder, channels: desiredChannels)
         if split < count {
             let tailSource: AVAudioPCMBuffer
             if writer?.channels == 2, let stereo = makeStereo(mic: mic, sys: sysScratch, count: count) {
@@ -559,7 +584,7 @@ public final class AudioRecorder: @unchecked Sendable {
         return outputDirectory
     }
 
-    private func beginChunk(at startMS: Int64, in folder: URL) {
+    private func beginChunk(at startMS: Int64, in folder: URL, channels: AVAudioChannelCount) {
         let stamp = DayTime.chunkFileStem(forMS: startMS)
         var stem = stamp
         var suffix = 1
@@ -571,7 +596,6 @@ public final class AudioRecorder: @unchecked Sendable {
             suffix += 1
         }
         do {
-            let channels: AVAudioChannelCount = systemAudioMixer.isActive ? 2 : 1
             writer = try ChunkWriter(
                 url: folder.appendingPathComponent("\(stem).\(AudioSettings.liveFileExtension)"),
                 channels: channels

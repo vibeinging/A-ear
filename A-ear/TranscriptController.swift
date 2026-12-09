@@ -30,6 +30,81 @@ struct TodoEntry: Identifiable, Equatable {
     }
 }
 
+struct SourceBadgeInfo: Equatable, Sendable {
+    let symbol: String
+    let label: String
+    let help: String
+}
+
+/// Precomputed conversation row metadata built off `@MainActor` so scrolling the timeline
+/// never loops over segments or scans device tiers during SwiftUI body evaluation.
+struct ConversationItemMeta: Identifiable, Equatable, Sendable {
+    let conversation: Conversation
+    let meeting: CalendarMeeting?
+    let sourceBadge: SourceBadgeInfo?
+    let notes: [NoteRecord]
+    let summary: ConversationSummaryRecord?
+    let isAmbientBystander: Bool
+    let isDualTrackCall: Bool
+    let isNoiseSnippet: Bool
+    let displayTitle: String
+    let previewText: String
+
+    var id: Int64 { conversation.id }
+}
+
+/// Isolated todo list state so todo toggles, additions, and floating overlay visibility
+/// never invalidate timeline, search, or settings views.
+@MainActor
+final class TodoUIState: ObservableObject {
+    @Published fileprivate(set) var todos: [TodoEntry] = []
+    @Published var isFloatingVisible: Bool = UserDefaults.standard.bool(forKey: "aear.floatingTodoVisible")
+    @Published var isFloatingPinned: Bool = UserDefaults.standard.bool(forKey: "aear.floatingTodoPinned")
+
+    var openTodos: [TodoEntry] {
+        todos.filter { !$0.isDone }
+    }
+
+    var doneTodos: [TodoEntry] {
+        todos.filter { $0.isDone }
+    }
+
+    var openCount: Int {
+        todos.reduce(0) { $0 + ($1.isDone ? 0 : 1) }
+    }
+}
+
+/// Isolated global search state with debounced async SQLite queries.
+@MainActor
+final class SearchUIState: ObservableObject {
+    @Published var query = ""
+    @Published var daysLimit = 30
+    @Published var speakerID: String?
+    @Published fileprivate(set) var results: [SegmentRecord] = []
+    @Published fileprivate(set) var isSearching = false
+}
+
+/// High-frequency live caption state isolated from `TranscriptController` so streaming ASR
+/// words only redraw compact live caption views instead of the entire app window.
+@MainActor
+final class LiveTranscriptState: ObservableObject {
+    @Published private(set) var finalized: [LiveUtterance] = []
+    @Published private(set) var volatile: LiveUtterance?
+
+    var utterances: [LiveUtterance] {
+        finalized + (volatile.map { [$0] } ?? [])
+    }
+
+    var isEmpty: Bool {
+        finalized.isEmpty && volatile == nil
+    }
+
+    func update(finalized: [LiveUtterance], volatile: LiveUtterance?) {
+        if self.finalized != finalized { self.finalized = finalized }
+        if self.volatile != volatile { self.volatile = volatile }
+    }
+}
+
 @MainActor
 final class TranscriptController: ObservableObject {
     enum Readiness: Equatable {
@@ -63,6 +138,8 @@ final class TranscriptController: ObservableObject {
         didSet { if day != oldValue { reload() } }
     }
     @Published private(set) var conversations: [Conversation] = []
+    /// Precomputed conversations sorted newest-first for the split-view timeline list & detail pane.
+    @Published private(set) var conversationItems: [ConversationItemMeta] = []
     @Published private(set) var chunkDevices: [Int64: String] = [:]
     @Published private(set) var dayNotes: [NoteRecord] = []
     @Published private(set) var dayMeetings: [CalendarMeeting] = []
@@ -72,6 +149,7 @@ final class TranscriptController: ObservableObject {
     private var quickNoteHotkey: GlobalHotkey?
     @Published private(set) var daySummaries: [DaySummary] = []
     @Published private(set) var recentSegments: [SegmentRecord] = []
+    @Published private(set) var latestSummary: ConversationSummaryRecord?
     @Published private(set) var speakers: [SpeakerRecord] = []
     @Published private(set) var speakerSampleCounts: [String: (enrolled: Int, labelled: Int)] = [:]
     @Published private(set) var voiceprintModelStatus: VoiceprintModelStatus = .notDownloaded
@@ -81,25 +159,51 @@ final class TranscriptController: ObservableObject {
     @Published private(set) var onlineTestResult: (ok: Bool, message: String)?
     @Published private(set) var diarizationSettings: DiarizationSettings
     @Published private(set) var llmSettings: LLMSettings
+    @Published private(set) var isLLMReady = false
     @Published private(set) var daySummariesMap: [Int64: ConversationSummaryRecord] = [:]
-    @Published private(set) var todos: [TodoEntry] = []
-    @Published var isFloatingTodoVisible: Bool = UserDefaults.standard.bool(forKey: "aear.floatingTodoVisible")
-    @Published var isFloatingTodoPinned: Bool = UserDefaults.standard.bool(forKey: "aear.floatingTodoPinned")
     @Published private(set) var summarizingConversationIDs: Set<Int64> = []
+    /// Navigation request set by Search / Todo / MenuBarPopover to highlight a conversation in Records.
+    @Published var requestedConversationStartMS: Int64?
 
-    var openTodoCount: Int {
-        todos.filter { !$0.isDone }.count
+    let todoState = TodoUIState()
+    let search = SearchUIState()
+
+    var todos: [TodoEntry] { todoState.todos }
+    var openTodoCount: Int { todoState.openCount }
+    var isFloatingTodoVisible: Bool {
+        get { todoState.isFloatingVisible }
+        set { todoState.isFloatingVisible = newValue }
     }
+    var isFloatingTodoPinned: Bool {
+        get { todoState.isFloatingPinned }
+        set { todoState.isFloatingPinned = newValue }
+    }
+    var substantiveItems: [ConversationItemMeta] {
+        conversationItems.filter { !$0.isNoiseSnippet }
+    }
+    var noiseItems: [ConversationItemMeta] {
+        conversationItems.filter { $0.isNoiseSnippet }
+    }
+
     @Published private(set) var refiningConversationIDs: Set<Int64> = []
     @Published var aiActionError: String?
     @Published private(set) var isTestingLLM = false
     @Published private(set) var llmTestResult: (ok: Bool, message: String)?
 
-    /// Global search state.
-    @Published var searchQuery = ""
-    @Published var searchDaysLimit = 30
-    @Published var searchSpeakerID: String?
-    @Published private(set) var searchResults: [SegmentRecord] = []
+    /// Forwarding wrappers for legacy callers.
+    var searchQuery: String {
+        get { search.query }
+        set { search.query = newValue }
+    }
+    var searchDaysLimit: Int {
+        get { search.daysLimit }
+        set { search.daysLimit = newValue }
+    }
+    var searchSpeakerID: String? {
+        get { search.speakerID }
+        set { search.speakerID = newValue }
+    }
+    var searchResults: [SegmentRecord] { search.results }
 
     /// Chunks recorded but not transcribed yet.
     @Published private(set) var pending = 0
@@ -111,12 +215,17 @@ final class TranscriptController: ObservableObject {
     @Published private(set) var isSyncing = false
     @Published private(set) var syncStatusMessage: String?
     @Published private(set) var linkBanner: LinkBanner?
-    /// Live utterances from the chunk currently being recorded (replaced once the chunk seals).
-    @Published private(set) var liveFinalized: [LiveUtterance] = []
-    @Published private(set) var liveVolatile: LiveUtterance?
+    @Published private(set) var recentAutoSummaryBanner: ConversationSummaryRecord?
+    /// Isolated live utterances from the chunk currently being recorded (replaced once sealed).
+    let live = LiveTranscriptState()
 
     var liveUtterances: [LiveUtterance] {
-        liveFinalized + (liveVolatile.map { [$0] } ?? [])
+        live.utterances
+    }
+
+    var isCallActiveProvider: (@Sendable () -> Bool)? {
+        get { callActiveBox.provider }
+        set { callActiveBox.provider = newValue }
     }
 
     let player = ChunkPlayer()
@@ -125,14 +234,27 @@ final class TranscriptController: ObservableObject {
     private let queue: TranscriptionQueue
     private let linker: SpeakerLinker
     private let liveTranscriber: LiveTranscriber
+    private let callActiveBox = CallActiveBox()
     private let log: @MainActor (EventKind, String) -> Void
     private var run: Task<Void, Never>?
     private var reloadWork: DispatchWorkItem?
+    private var reloadGeneration: UInt64 = 0
+    private var searchWork: DispatchWorkItem?
+    private var searchGeneration: UInt64 = 0
+    private var searchCancellables: Set<AnyCancellable> = []
+    private var pendingJumpSegmentID: Int64?
     private var bannerDismissWork: DispatchWorkItem?
+    private var autoSummaryDismissWork: DispatchWorkItem?
+    private var callEndedSummaryWork: DispatchWorkItem?
     private var autoSummaryTimer: Timer?
     private var isCheckingAutoSummaries = false
     private var floatingTodoPanel: FloatingTodoPanelController?
     private var liveSnapshotWork: DispatchWorkItem?
+    private var liveCaptionDemandCount = 0
+    private var isCallLiveActive = false
+    private var isRecordingLive = false
+    private var currentChunkAnchorMS: Int64?
+    private var liveStopGraceWork: DispatchWorkItem?
     private var following: AnyCancellable?
     private let locale = Locale(identifier: "zh-CN")
 
@@ -153,11 +275,11 @@ final class TranscriptController: ObservableObject {
         reload()
         loadSpeakers()
         refreshVoiceprintModelStatus()
+        refreshLLMReadiness()
         liveTranscriber.onUpdate = { [weak self] finalized, volatile in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.liveFinalized = finalized
-                self.liveVolatile = volatile
+                self.live.update(finalized: finalized, volatile: volatile)
                 self.scheduleLiveSnapshot()
             }
         }
@@ -165,6 +287,18 @@ final class TranscriptController: ObservableObject {
             guard let self, self.nowPlayingID != sentence?.id else { return }
             self.nowPlayingID = sentence?.id
         }
+        search.$query
+            .dropFirst()
+            .sink { [weak self] _ in self?.scheduleSearch(debounceMS: 220) }
+            .store(in: &searchCancellables)
+        search.$daysLimit
+            .dropFirst()
+            .sink { [weak self] _ in self?.scheduleSearch(debounceMS: 0) }
+            .store(in: &searchCancellables)
+        search.$speakerID
+            .dropFirst()
+            .sink { [weak self] _ in self?.scheduleSearch(debounceMS: 0) }
+            .store(in: &searchCancellables)
         Task {
             await queue.setDeletesSilentAudio(settings.deleteSilentAudio)
             await queue.setEventHandler { [weak self] event in
@@ -209,7 +343,14 @@ final class TranscriptController: ObservableObject {
             readiness = .ready
             refreshPending()
             kick()
-        } else if status.speechTranscriber.supported || status.dictationTranscriber.supported {
+        } else if (status.speechTranscriber.supported && status.speechTranscriber.needsDownload)
+               || (status.dictationTranscriber.supported && status.dictationTranscriber.needsDownload) {
+            readiness = .missingModel
+        } else if status.sfSpeechRecognizer.installed {
+            readiness = .ready
+            refreshPending()
+            kick()
+        } else if status.speechTranscriber.supported || status.dictationTranscriber.supported || status.sfSpeechRecognizer.supported {
             readiness = .missingModel
         } else {
             readiness = .unavailable("这台 Mac 的语音识别不支持中文（zh-CN）")
@@ -238,6 +379,7 @@ final class TranscriptController: ObservableObject {
         let oldDiarization = diarizationSettings
         diarizationSettings = settings.diarization
         llmSettings = settings.llm
+        refreshLLMReadiness()
         let linker = linker
         Task {
             await queue.setDeletesSilentAudio(settings.deleteSilentAudio)
@@ -248,6 +390,20 @@ final class TranscriptController: ObservableObject {
                 await MainActor.run {
                     self.reload()
                     self.syncAllTranscriptFiles()
+                }
+            }
+        }
+    }
+
+    func refreshLLMReadiness() {
+        let settings = llmSettings
+        Task.detached(priority: .utility) { [weak self] in
+            let apiKey = settings.requiresAPIKey ? KeychainSecret.load(account: LLMClient.keychainAccount) : nil
+            let ready = settings.isReady(apiKey: apiKey)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.isLLMReady != ready {
+                    self.isLLMReady = ready
                 }
             }
         }
@@ -313,28 +469,148 @@ final class TranscriptController: ObservableObject {
     }
 
     func reload() {
-        let segments = (try? store.segments(onDay: day)) ?? []
-        let dayChunks = (try? store.chunks(onDay: day)) ?? []
-        chunkDevices = Dictionary(uniqueKeysWithValues: dayChunks.map { ($0.id, $0.deviceName) })
-        dayNotes = (try? store.notes(onDay: day)) ?? []
-        let cachedSummaries = (try? store.conversationSummaries(onDay: day)) ?? []
-        daySummariesMap = Dictionary(uniqueKeysWithValues: cachedSummaries.map { ($0.conversationStartMS, $0) })
-        calendarAuthorized = calendarContext.isAuthorized
-        dayMeetings = calendarAuthorized ? calendarContext.meetings(onDay: day) : []
-        let windows = Self.contextWindows(from: dayMeetings)
-        let chunkOrigins = Dictionary(uniqueKeysWithValues: dayChunks.map { ($0.id, $0.origin) })
-        conversations = ConversationGrouper.group(segments, windows: windows, chunkOrigins: chunkOrigins)
-        daySummaries = (try? store.daySummaries(limit: 60)) ?? []
-        recentSegments = (try? store.recentSegments(limit: 3)) ?? []
-        reloadTodos()
-        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            runSearch()
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        let targetDay = day
+        let store = store
+        let calendar = calendarContext
+        let hasSelfVP = hasSelfVoiceprint
+        let selfSpeakerID = speakers.first(where: { $0.isSelf })?.id
+        let searchNeedsRefresh = !search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let segments = (try? store.segments(onDay: targetDay)) ?? []
+            let dayChunks = (try? store.chunks(onDay: targetDay)) ?? []
+            let chunkDevices = Dictionary(uniqueKeysWithValues: dayChunks.map { ($0.id, $0.deviceName) })
+            let dayNotes = (try? store.notes(onDay: targetDay)) ?? []
+            let cachedSummaries = (try? store.conversationSummaries(onDay: targetDay)) ?? []
+            let summariesMap = Dictionary(uniqueKeysWithValues: cachedSummaries.map { ($0.conversationStartMS, $0) })
+            let calendarAuthorized = calendar.isAuthorized
+            let dayMeetings = calendarAuthorized ? calendar.meetings(onDay: targetDay) : []
+            let windows = Self.contextWindows(from: dayMeetings)
+            let chunkOrigins = Dictionary(uniqueKeysWithValues: dayChunks.map { ($0.id, $0.origin) })
+            let convs = ConversationGrouper.group(segments, windows: windows, chunkOrigins: chunkOrigins)
+            let items = Self.buildConversationItems(
+                conversations: convs,
+                chunkDevices: chunkDevices,
+                dayNotes: dayNotes,
+                dayMeetings: dayMeetings,
+                summariesMap: summariesMap,
+                hasSelfVoiceprint: hasSelfVP,
+                selfSpeakerID: selfSpeakerID
+            )
+            let daySummaries = (try? store.daySummaries(limit: 60)) ?? []
+            let recentSegments = (try? store.recentSegments(limit: 3)) ?? []
+            let latestSummary = (try? store.recentConversationSummaries(limitDays: 14))?.first
+            let todos = Self.buildTodos(store: store, limitDays: 30)
+
+            await MainActor.run { [weak self] in
+                guard let self, self.reloadGeneration == generation, self.day == targetDay else { return }
+                if self.chunkDevices != chunkDevices { self.chunkDevices = chunkDevices }
+                if self.dayNotes != dayNotes { self.dayNotes = dayNotes }
+                if self.daySummariesMap != summariesMap { self.daySummariesMap = summariesMap }
+                if self.calendarAuthorized != calendarAuthorized { self.calendarAuthorized = calendarAuthorized }
+                if self.dayMeetings != dayMeetings { self.dayMeetings = dayMeetings }
+                if self.conversations != convs { self.conversations = convs }
+                if self.conversationItems != items { self.conversationItems = items }
+                if self.daySummaries != daySummaries { self.daySummaries = daySummaries }
+                if self.recentSegments != recentSegments { self.recentSegments = recentSegments }
+                if self.latestSummary != latestSummary { self.latestSummary = latestSummary }
+                if self.todoState.todos != todos { self.todoState.todos = todos }
+
+                if let pendingSegID = self.pendingJumpSegmentID,
+                   let match = items.first(where: { $0.conversation.segments.contains(where: { $0.id == pendingSegID }) }) {
+                    self.pendingJumpSegmentID = nil
+                    self.requestedConversationStartMS = match.conversation.startMS
+                }
+                if searchNeedsRefresh {
+                    self.runSearch()
+                }
+            }
         }
     }
 
     // MARK: - Unified Todo List & Floating Todo Panel
 
-    func reloadTodos(limitDays: Int = 30) {
+    nonisolated private static func buildConversationItems(
+        conversations: [Conversation],
+        chunkDevices: [Int64: String],
+        dayNotes: [NoteRecord],
+        dayMeetings: [CalendarMeeting],
+        summariesMap: [Int64: ConversationSummaryRecord],
+        hasSelfVoiceprint: Bool,
+        selfSpeakerID: String?
+    ) -> [ConversationItemMeta] {
+        conversations.reversed().map { conversation in
+            let meeting = CalendarContext.match(conversation: conversation, in: dayMeetings)
+            let badge = Self.sourceBadgeInfo(for: conversation, chunkDevices: chunkDevices)
+            let notes = dayNotes.filter { $0.conversationStartMS == conversation.startMS }
+            let summary = summariesMap[conversation.startMS]
+            let isDualTrackCall = conversation.isDualTrackCall
+            let isBystander: Bool = {
+                guard hasSelfVoiceprint,
+                      conversation.segments.count >= 4,
+                      meeting == nil,
+                      !isDualTrackCall else { return false }
+                let userSpoke = conversation.segments.contains { seg in
+                    if let selfSpeakerID, seg.speakerID == selfSpeakerID { return true }
+                    return seg.displaySpeaker == "我"
+                }
+                return !userSpoke
+            }()
+            let isNoise = conversation.isNoiseSnippet(
+                hasSummary: summary != nil,
+                hasMeeting: meeting != nil,
+                hasNotes: !notes.isEmpty,
+                isAmbientBystander: isBystander
+            )
+            let startClock = String(DayTime.clockString(forMS: conversation.startMS).prefix(5))
+            let title: String
+            if let summaryTitle = summary?.title.trimmingCharacters(in: .whitespacesAndNewlines), !summaryTitle.isEmpty {
+                title = summaryTitle
+            } else if let meetingTitle = meeting?.title.trimmingCharacters(in: .whitespacesAndNewlines), !meetingTitle.isEmpty {
+                title = meetingTitle
+            } else if isDualTrackCall {
+                title = "双轨通话 · \(startClock)"
+            } else if let firstText = conversation.segments.first?.displayText.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !firstText.isEmpty {
+                title = firstText.count > 22 ? String(firstText.prefix(22)) + "…" : firstText
+            } else {
+                title = "对话记录 · \(startClock)"
+            }
+
+            let preview: String
+            if let summaryBody = summary?.summary.trimmingCharacters(in: .whitespacesAndNewlines), !summaryBody.isEmpty {
+                preview = summaryBody
+            } else {
+                let joined = conversation.segments.prefix(3)
+                    .map { seg -> String in
+                        let text = seg.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let speaker = seg.displaySpeaker, !speaker.isEmpty {
+                            return "\(speaker)：\(text)"
+                        }
+                        return text
+                    }
+                    .joined(separator: " ")
+                preview = joined.count > 90 ? String(joined.prefix(90)) + "…" : joined
+            }
+
+            return ConversationItemMeta(
+                conversation: conversation,
+                meeting: meeting,
+                sourceBadge: badge,
+                notes: notes,
+                summary: summary,
+                isAmbientBystander: isBystander,
+                isDualTrackCall: isDualTrackCall,
+                isNoiseSnippet: isNoise,
+                displayTitle: title,
+                previewText: preview
+            )
+        }
+    }
+
+    nonisolated private static func buildTodos(store: Store, limitDays: Int = 30) -> [TodoEntry] {
         var collected: [TodoEntry] = []
         let summaries = (try? store.recentConversationSummaries(limitDays: limitDays)) ?? []
         for summary in summaries {
@@ -370,67 +646,130 @@ final class TranscriptController: ObservableObject {
             if lhs.isDone != rhs.isDone { return !lhs.isDone }
             return lhs.timeMS > rhs.timeMS
         }
-        todos = collected
+        return collected
+    }
+
+    func reloadTodos(limitDays: Int = 30) {
+        let store = store
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let collected = Self.buildTodos(store: store, limitDays: limitDays)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.todoState.todos != collected {
+                    self.todoState.todos = collected
+                }
+            }
+        }
+    }
+
+    private func refreshDaySummariesAndTodosAsync(affectingDay itemDay: String) {
+        let store = store
+        let currentDay = day
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let collected = Self.buildTodos(store: store, limitDays: 30)
+            let daySummariesList: [ConversationSummaryRecord]? = (itemDay == currentDay)
+                ? ((try? store.conversationSummaries(onDay: currentDay)) ?? [])
+                : nil
+            let latest = (try? store.recentConversationSummaries(limitDays: 14))?.first
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.todoState.todos != collected {
+                    self.todoState.todos = collected
+                }
+                if self.latestSummary != latest {
+                    self.latestSummary = latest
+                }
+                if let list = daySummariesList, currentDay == self.day {
+                    let map = Dictionary(uniqueKeysWithValues: list.map { ($0.conversationStartMS, $0) })
+                    self.daySummariesMap = map
+                    self.conversationItems = Self.buildConversationItems(
+                        conversations: self.conversations,
+                        chunkDevices: self.chunkDevices,
+                        dayNotes: self.dayNotes,
+                        dayMeetings: self.dayMeetings,
+                        summariesMap: map,
+                        hasSelfVoiceprint: self.hasSelfVoiceprint,
+                        selfSpeakerID: self.speakers.first(where: { $0.isSelf })?.id
+                    )
+                }
+            }
+        }
     }
 
     func toggleTodo(_ entry: TodoEntry) {
-        switch entry.origin {
-        case .ai(let itemDay, let convStartMS, let actionItemID):
-            _ = try? store.setActionItemDone(
-                day: itemDay,
-                conversationStartMS: convStartMS,
-                actionItemID: actionItemID,
-                isDone: !entry.isDone
-            )
-            if itemDay == day {
-                let cached = (try? store.conversationSummaries(onDay: day)) ?? []
-                daySummariesMap = Dictionary(uniqueKeysWithValues: cached.map { ($0.conversationStartMS, $0) })
+        let store = store
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let itemDay: String
+            switch entry.origin {
+            case .ai(let d, let convStartMS, let actionItemID):
+                itemDay = d
+                _ = try? store.setActionItemDone(
+                    day: d,
+                    conversationStartMS: convStartMS,
+                    actionItemID: actionItemID,
+                    isDone: !entry.isDone
+                )
+            case .manual(let id):
+                itemDay = ""
+                var list = (try? store.manualTodos()) ?? []
+                if let idx = list.firstIndex(where: { $0.id == id }) {
+                    list[idx].isDone.toggle()
+                    try? store.saveManualTodos(list)
+                }
             }
-        case .manual(let id):
-            var list = (try? store.manualTodos()) ?? []
-            if let idx = list.firstIndex(where: { $0.id == id }) {
-                list[idx].isDone.toggle()
-                try? store.saveManualTodos(list)
+            await MainActor.run { [weak self] in
+                self?.refreshDaySummariesAndTodosAsync(affectingDay: itemDay)
             }
         }
-        reloadTodos()
     }
 
     func toggleActionItem(in summary: ConversationSummaryRecord, item: ActionItem) {
-        _ = try? store.setActionItemDone(
-            day: summary.day,
-            conversationStartMS: summary.conversationStartMS,
-            actionItemID: item.id,
-            isDone: !item.isDone
-        )
-        let cached = (try? store.conversationSummaries(onDay: day)) ?? []
-        daySummariesMap = Dictionary(uniqueKeysWithValues: cached.map { ($0.conversationStartMS, $0) })
-        reloadTodos()
+        let store = store
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = try? store.setActionItemDone(
+                day: summary.day,
+                conversationStartMS: summary.conversationStartMS,
+                actionItemID: item.id,
+                isDone: !item.isDone
+            )
+            await MainActor.run { [weak self] in
+                self?.refreshDaySummariesAndTodosAsync(affectingDay: summary.day)
+            }
+        }
     }
 
     func addManualTodo(_ task: String, owner: String = "我") {
         let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        var list = (try? store.manualTodos()) ?? []
-        list.insert(ManualTodoRecord(task: trimmed, owner: owner), at: 0)
-        try? store.saveManualTodos(list)
-        reloadTodos()
+        let store = store
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var list = (try? store.manualTodos()) ?? []
+            list.insert(ManualTodoRecord(task: trimmed, owner: owner), at: 0)
+            try? store.saveManualTodos(list)
+            await MainActor.run { [weak self] in
+                self?.reloadTodos()
+            }
+        }
     }
 
     func deleteTodo(_ entry: TodoEntry) {
-        switch entry.origin {
-        case .ai(let itemDay, let convStartMS, let actionItemID):
-            _ = try? store.deleteActionItem(day: itemDay, conversationStartMS: convStartMS, actionItemID: actionItemID)
-            if itemDay == day {
-                let cached = (try? store.conversationSummaries(onDay: day)) ?? []
-                daySummariesMap = Dictionary(uniqueKeysWithValues: cached.map { ($0.conversationStartMS, $0) })
+        let store = store
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let itemDay: String
+            switch entry.origin {
+            case .ai(let d, let convStartMS, let actionItemID):
+                itemDay = d
+                _ = try? store.deleteActionItem(day: d, conversationStartMS: convStartMS, actionItemID: actionItemID)
+            case .manual(let id):
+                itemDay = ""
+                var list = (try? store.manualTodos()) ?? []
+                list.removeAll { $0.id == id }
+                try? store.saveManualTodos(list)
             }
-        case .manual(let id):
-            var list = (try? store.manualTodos()) ?? []
-            list.removeAll { $0.id == id }
-            try? store.saveManualTodos(list)
+            await MainActor.run { [weak self] in
+                self?.refreshDaySummariesAndTodosAsync(affectingDay: itemDay)
+            }
         }
-        reloadTodos()
     }
 
     func playTodoAudio(_ entry: TodoEntry) {
@@ -578,6 +917,14 @@ final class TranscriptController: ObservableObject {
 
     /// Returns a source badge if this conversation includes Watch/iPhone audio or merged multi-device tracks.
     func sourceBadge(for conversation: Conversation) -> (symbol: String, label: String, help: String)? {
+        guard let info = Self.sourceBadgeInfo(for: conversation, chunkDevices: chunkDevices) else { return nil }
+        return (info.symbol, info.label, info.help)
+    }
+
+    nonisolated private static func sourceBadgeInfo(
+        for conversation: Conversation,
+        chunkDevices: [Int64: String]
+    ) -> SourceBadgeInfo? {
         var tiers: Set<RecordingSourceTier> = []
         for segment in conversation.segments {
             let merged = segment.mergedSourceTiers
@@ -589,30 +936,30 @@ final class TranscriptController: ObservableObject {
         }
         if tiers.count >= 2 {
             if tiers.contains(.mac) && tiers.contains(.watch) && !tiers.contains(.iphone) {
-                return (
-                    "applewatch.radiowaves.left.and.right",
-                    "Mac + Watch 已整合",
-                    "已按时间戳自动整合 Mac 与 Apple Watch 重叠录音并去重"
+                return SourceBadgeInfo(
+                    symbol: "applewatch.radiowaves.left.and.right",
+                    label: "Mac + Watch 已整合",
+                    help: "已按时间戳自动整合 Mac 与 Apple Watch 重叠录音并去重"
                 )
             }
             if tiers.contains(.mac) && tiers.contains(.iphone) && !tiers.contains(.watch) {
-                return (
-                    "iphone.and.arrow.forward",
-                    "Mac + iPhone 已整合",
-                    "已按时间戳自动整合 Mac 与 iPhone 重叠录音并去重"
+                return SourceBadgeInfo(
+                    symbol: "iphone.and.arrow.forward",
+                    label: "Mac + iPhone 已整合",
+                    help: "已按时间戳自动整合 Mac 与 iPhone 重叠录音并去重"
                 )
             }
-            return (
-                "waveform.badge.plus",
-                "多端已整合",
-                "已按时间戳自动整合多端重叠录音并去重"
+            return SourceBadgeInfo(
+                symbol: "waveform.badge.plus",
+                label: "多端已整合",
+                help: "已按时间戳自动整合多端重叠录音并去重"
             )
         }
         if tiers.contains(.watch) {
-            return ("applewatch", "Apple Watch", "来自 Apple Watch 录音")
+            return SourceBadgeInfo(symbol: "applewatch", label: "Apple Watch", help: "来自 Apple Watch 录音")
         }
         if tiers.contains(.iphone) {
-            return ("iphone", "iPhone", "来自 iPhone 录音")
+            return SourceBadgeInfo(symbol: "iphone", label: "iPhone", help: "来自 iPhone 录音")
         }
         return nil
     }
@@ -638,30 +985,86 @@ final class TranscriptController: ObservableObject {
     }
 
     func jumpToAndPlay(_ segment: SegmentRecord) {
-        if day != segment.day {
-            day = segment.day
+        jumpToConversation(day: segment.day, conversationStartMS: nil, playSegment: segment)
+    }
+
+    func jumpToConversation(day targetDay: String, conversationStartMS: Int64?, playSegment: SegmentRecord? = nil) {
+        if let conversationStartMS {
+            pendingJumpSegmentID = nil
+            requestedConversationStartMS = conversationStartMS
+        } else if let playSegment {
+            if targetDay == day,
+               let match = conversationItems.first(where: { $0.conversation.segments.contains(where: { $0.id == playSegment.id }) }) {
+                pendingJumpSegmentID = nil
+                requestedConversationStartMS = match.conversation.startMS
+            } else {
+                pendingJumpSegmentID = playSegment.id
+            }
         }
-        play(segment)
+        if day != targetDay {
+            day = targetDay
+        }
+        if let playSegment {
+            play(playSegment)
+        }
     }
 
     // MARK: - Search & Copy
 
-    func runSearch() {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    func scheduleSearch(debounceMS: Int = 220) {
+        searchWork?.cancel()
+        let trimmed = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            searchResults = []
+            searchGeneration &+= 1
+            search.results = []
+            search.isSearching = false
             return
         }
-        var sinceDay: String?
-        if searchDaysLimit > 0, let todayOrdinal = DayTime.dayOrdinal(DayTime.dayKey(for: Date())) {
-            sinceDay = DayTime.day(fromOrdinal: todayOrdinal - searchDaysLimit)
+        if debounceMS <= 0 {
+            runSearch()
+            return
         }
-        searchResults = (try? store.searchSegments(
-            query: trimmed,
-            sinceDay: sinceDay,
-            speakerID: searchSpeakerID,
-            limit: 120
-        )) ?? []
+        let work = DispatchWorkItem { [weak self] in
+            self?.runSearch()
+        }
+        searchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(debounceMS), execute: work)
+    }
+
+    func runSearch() {
+        searchWork?.cancel()
+        searchWork = nil
+        let trimmed = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchGeneration &+= 1
+            search.results = []
+            search.isSearching = false
+            return
+        }
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        let daysLimit = search.daysLimit
+        let speakerID = search.speakerID
+        let store = store
+        search.isSearching = true
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var sinceDay: String?
+            if daysLimit > 0, let todayOrdinal = DayTime.dayOrdinal(DayTime.dayKey(for: Date())) {
+                sinceDay = DayTime.day(fromOrdinal: todayOrdinal - daysLimit)
+            }
+            let found = (try? store.searchSegments(
+                query: trimmed,
+                sinceDay: sinceDay,
+                speakerID: speakerID,
+                limit: 120
+            )) ?? []
+            await MainActor.run { [weak self] in
+                guard let self, self.searchGeneration == generation else { return }
+                self.search.results = found
+                self.search.isSearching = false
+            }
+        }
     }
 
     func formatConversation(_ conversation: Conversation) -> String {
@@ -676,9 +1079,60 @@ final class TranscriptController: ObservableObject {
         return "[\(time)] \(segment.displayText)"
     }
 
+    private var shouldRunLiveTranscriber: Bool {
+        isRecordingLive && (liveCaptionDemandCount > 0 || isCallLiveActive)
+    }
+
+    func beginLiveCaptionDemand() {
+        liveCaptionDemandCount += 1
+        reconcileLiveTranscriber()
+    }
+
+    func endLiveCaptionDemand() {
+        liveCaptionDemandCount = max(0, liveCaptionDemandCount - 1)
+        reconcileLiveTranscriber()
+    }
+
+    func setCallLiveCaptionActive(_ active: Bool) {
+        guard isCallLiveActive != active else { return }
+        isCallLiveActive = active
+        reconcileLiveTranscriber()
+    }
+
+    private func reconcileLiveTranscriber() {
+        if shouldRunLiveTranscriber {
+            liveStopGraceWork?.cancel()
+            liveStopGraceWork = nil
+            if !liveTranscriber.isActive {
+                liveTranscriber.start(anchorMS: currentChunkAnchorMS ?? DayTime.nowMS())
+            }
+        } else if liveTranscriber.isActive && liveStopGraceWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.liveStopGraceWork = nil
+                if !self.shouldRunLiveTranscriber {
+                    self.liveTranscriber.stop()
+                }
+            }
+            liveStopGraceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+        }
+    }
+
     /// Starts a fresh live streaming session anchored at a chunk's wall-clock start time.
     nonisolated func startLiveSession(anchorMS: Int64) {
-        liveTranscriber.start(anchorMS: anchorMS)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isRecordingLive = true
+            self.currentChunkAnchorMS = anchorMS
+            self.liveStopGraceWork?.cancel()
+            self.liveStopGraceWork = nil
+            if self.shouldRunLiveTranscriber {
+                self.liveTranscriber.start(anchorMS: anchorMS)
+            } else if self.liveTranscriber.isActive {
+                self.liveTranscriber.stop()
+            }
+        }
     }
 
     /// Feeds converted 16 kHz mono Float32 PCM straight to the live transcriber (off MainActor).
@@ -688,10 +1142,16 @@ final class TranscriptController: ObservableObject {
 
     /// Stops live transcription when recording pauses or stops.
     func stopLiveSession() {
+        isRecordingLive = false
+        currentChunkAnchorMS = nil
+        liveStopGraceWork?.cancel()
+        liveStopGraceWork = nil
         liveTranscriber.stop()
         liveSnapshotWork?.cancel()
         liveSnapshotWork = nil
-        try? FileManager.default.removeItem(at: StorageLayout.liveTranscriptURL)
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: StorageLayout.liveTranscriptURL)
+        }
     }
 
     private func scheduleLiveSnapshot() {
@@ -699,7 +1159,9 @@ final class TranscriptController: ObservableObject {
         let items = liveUtterances
         let url = StorageLayout.liveTranscriptURL
         if items.isEmpty {
-            try? FileManager.default.removeItem(at: url)
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: url)
+            }
             return
         }
         let work = DispatchWorkItem {
@@ -743,8 +1205,7 @@ final class TranscriptController: ObservableObject {
     // MARK: - Built-in LLM (Overlap Fusion, Polishing & Summaries)
 
     var isLLMConfigured: Bool {
-        let apiKey = KeychainSecret.load(account: LLMClient.keychainAccount)
-        return llmSettings.isReady(apiKey: apiKey)
+        isLLMReady
     }
 
     func testLLMConnection(settings: LLMSettings, apiKey: String) {
@@ -764,9 +1225,8 @@ final class TranscriptController: ObservableObject {
 
     func refineConversation(_ conversation: Conversation) {
         guard !refiningConversationIDs.contains(conversation.startMS) else { return }
-        let apiKey = KeychainSecret.load(account: LLMClient.keychainAccount)
-        guard llmSettings.isReady(apiKey: apiKey) else {
-            aiActionError = "请先在「存储与设置 → AI 大模型」启用并配置模型或 API Key"
+        guard llmSettings.enabled else {
+            aiActionError = "请先在「设置 → AI 与声纹」启用并配置模型或 API Key"
             return
         }
         aiActionError = nil
@@ -780,6 +1240,15 @@ final class TranscriptController: ObservableObject {
         let dayKey = segments.first?.day ?? day
 
         Task.detached(priority: .utility) { [weak self] in
+            let apiKey = settings.requiresAPIKey ? KeychainSecret.load(account: LLMClient.keychainAccount) : nil
+            guard settings.isReady(apiKey: apiKey) else {
+                await MainActor.run { [weak self] in
+                    self?.refiningConversationIDs.remove(convStartMS)
+                    self?.isLLMReady = false
+                    self?.aiActionError = "请先在「设置 → AI 与声纹」启用并配置模型或 API Key"
+                }
+                return
+            }
             var actionError: String?
             do {
                 let chunks = (try? store.chunks(onDay: dayKey)) ?? []
@@ -817,9 +1286,8 @@ final class TranscriptController: ObservableObject {
 
     func summarizeConversation(_ conversation: Conversation) {
         guard !summarizingConversationIDs.contains(conversation.startMS) else { return }
-        let apiKey = KeychainSecret.load(account: LLMClient.keychainAccount)
-        guard llmSettings.isReady(apiKey: apiKey) else {
-            aiActionError = "请先在「存储与设置 → AI 大模型」启用并配置模型或 API Key"
+        guard llmSettings.enabled else {
+            aiActionError = "请先在「设置 → AI 与声纹」启用并配置模型或 API Key"
             return
         }
         aiActionError = nil
@@ -832,6 +1300,15 @@ final class TranscriptController: ObservableObject {
         let meetingTitle = calendarMeeting(for: conversation)?.title
 
         Task.detached(priority: .utility) { [weak self] in
+            let apiKey = settings.requiresAPIKey ? KeychainSecret.load(account: LLMClient.keychainAccount) : nil
+            guard settings.isReady(apiKey: apiKey) else {
+                await MainActor.run { [weak self] in
+                    self?.summarizingConversationIDs.remove(conversation.startMS)
+                    self?.isLLMReady = false
+                    self?.aiActionError = "请先在「设置 → AI 与声纹」启用并配置模型或 API Key"
+                }
+                return
+            }
             var actionError: String?
             do {
                 let draft = try await LLMClient.summarizeConversation(
@@ -917,14 +1394,44 @@ final class TranscriptController: ObservableObject {
         }
     }
 
+    func handleCallEnded() {
+        kick()
+        callEndedSummaryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.checkSettledConversationsForAutoSummary()
+        }
+        callEndedSummaryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 33, execute: work)
+    }
+
+    func dismissAutoSummaryBanner() {
+        autoSummaryDismissWork?.cancel()
+        autoSummaryDismissWork = nil
+        recentAutoSummaryBanner = nil
+    }
+
+    private func showAutoSummaryBanner(_ summary: ConversationSummaryRecord) {
+        autoSummaryDismissWork?.cancel()
+        recentAutoSummaryBanner = summary
+        let convStart = summary.conversationStartMS
+        let work = DispatchWorkItem { [weak self] in
+            if self?.recentAutoSummaryBanner?.conversationStartMS == convStart {
+                self?.recentAutoSummaryBanner = nil
+            }
+        }
+        autoSummaryDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18, execute: work)
+    }
+
     nonisolated private static func runAutoLLMEnhancements(
         chunk: ChunkRecord,
         store: Store,
         settings: LLMSettings,
-        meetings: [CalendarMeeting]
-    ) async {
+        meetings: [CalendarMeeting],
+        isCallCurrentlyActive: Bool
+    ) async -> [ConversationSummaryRecord] {
         let apiKey = KeychainSecret.load(account: LLMClient.keychainAccount)
-        guard settings.isReady(apiKey: apiKey) else { return }
+        guard settings.isReady(apiKey: apiKey) else { return [] }
 
         let chunks = (try? store.chunks(onDay: chunk.day)) ?? []
         let deviceMap = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0.deviceName) })
@@ -952,14 +1459,16 @@ final class TranscriptController: ObservableObject {
         }
 
         if settings.autoSummarizeConversations {
-            await Self.summarizeSettledConversations(
+            return await Self.summarizeSettledConversations(
                 onDay: chunk.day,
                 store: store,
                 settings: settings,
                 apiKey: apiKey,
-                meetings: meetings
+                meetings: meetings,
+                isCallCurrentlyActive: isCallCurrentlyActive
             )
         }
+        return []
     }
 
     private func startAutoSummarySettlementTimer() {
@@ -972,29 +1481,40 @@ final class TranscriptController: ObservableObject {
     }
 
     private func checkSettledConversationsForAutoSummary() {
-        guard llmSettings.autoSummarizeConversations, !isCheckingAutoSummaries else { return }
-        let apiKey = KeychainSecret.load(account: LLMClient.keychainAccount)
-        guard llmSettings.isReady(apiKey: apiKey) else { return }
+        guard llmSettings.enabled, llmSettings.autoSummarizeConversations, !isCheckingAutoSummaries else { return }
 
         isCheckingAutoSummaries = true
         let today = DayTime.dayKey(for: Date())
         let store = store
         let settings = llmSettings
-        let meetings = (day == today && calendarAuthorized) ? dayMeetings : (calendarAuthorized ? calendarContext.meetings(onDay: today) : [])
+        let preloadedMeetings: [CalendarMeeting]? = (day == today && calendarAuthorized) ? dayMeetings : nil
+        let calendar = calendarContext
+        let calendarAuthorized = calendarAuthorized
+        let isCallLive = callActiveBox.isCallActive
         Task.detached(priority: .utility) { [weak self] in
-            let generated = await Self.summarizeSettledConversations(
+            let apiKey = settings.requiresAPIKey ? KeychainSecret.load(account: LLMClient.keychainAccount) : nil
+            guard settings.isReady(apiKey: apiKey) else {
+                await MainActor.run { [weak self] in
+                    self?.isCheckingAutoSummaries = false
+                }
+                return
+            }
+            let meetings = preloadedMeetings ?? (calendarAuthorized ? calendar.meetings(onDay: today) : [])
+            let created = await Self.summarizeSettledConversations(
                 onDay: today,
                 store: store,
                 settings: settings,
                 apiKey: apiKey,
-                meetings: meetings
+                meetings: meetings,
+                isCallCurrentlyActive: isCallLive
             )
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isCheckingAutoSummaries = false
-                if generated > 0 {
+                if let latest = created.last {
                     self.reload()
                     self.syncDayTranscriptFile(today)
+                    self.showAutoSummaryBanner(latest)
                 }
             }
         }
@@ -1010,20 +1530,19 @@ final class TranscriptController: ObservableObject {
         store: Store,
         settings: LLMSettings,
         apiKey: String?,
-        meetings: [CalendarMeeting]
-    ) async -> Int {
+        meetings: [CalendarMeeting],
+        isCallCurrentlyActive: Bool
+    ) async -> [ConversationSummaryRecord] {
         let segments = (try? store.segments(onDay: dayKey)) ?? []
-        guard !segments.isEmpty else { return 0 }
+        guard !segments.isEmpty else { return [] }
         let chunks = (try? store.chunks(onDay: dayKey)) ?? []
         let chunkOrigins = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0.origin) })
         let windows = contextWindows(from: meetings)
         let conversations = ConversationGrouper.group(segments, windows: windows, chunkOrigins: chunkOrigins)
-        guard !conversations.isEmpty else { return 0 }
+        guard !conversations.isEmpty else { return [] }
 
         let nowMS = DayTime.nowMS()
         let callChunkIDs = Set(segments.filter { $0.speakerLabel == "对方" }.map(\.chunkID))
-        let latestChunkID = chunks.max(by: { $0.endMS < $1.endMS })?.id
-        let isCallCurrentlyActive = latestChunkID.map { callChunkIDs.contains($0) } ?? false
 
         let existingSummaries = (try? store.conversationSummaries(onDay: dayKey)) ?? []
         let existingMap = Dictionary(uniqueKeysWithValues: existingSummaries.map { ($0.conversationStartMS, $0) })
@@ -1036,7 +1555,7 @@ final class TranscriptController: ObservableObject {
             return counts.enrolled > 0 || counts.labelled > 0
         }()
 
-        var generatedCount = 0
+        var createdRecords: [ConversationSummaryRecord] = []
         for conv in conversations {
             let existing = existingMap[conv.startMS]
             guard existing == nil || existing!.conversationEndMS < conv.endMS else { continue }
@@ -1070,10 +1589,10 @@ final class TranscriptController: ObservableObject {
                     model: settings.model
                 )
                 try? store.upsertConversationSummary(record)
-                generatedCount += 1
+                createdRecords.append(record)
             }
         }
-        return generatedCount
+        return createdRecords
     }
 
     // MARK: - Speakers, Local Voiceprint Model & Online Diarization
@@ -1085,10 +1604,17 @@ final class TranscriptController: ObservableObject {
 
     func refreshVoiceprintModelStatus() {
         if case .downloading = voiceprintModelStatus { return }
-        if VoiceprintService.modelIsDownloaded {
-            voiceprintModelStatus = .ready(bytes: VoiceprintService.modelDiskBytes)
-        } else {
-            voiceprintModelStatus = .notDownloaded
+        Task.detached(priority: .utility) { [weak self] in
+            let status: VoiceprintModelStatus = VoiceprintService.modelIsDownloaded
+                ? .ready(bytes: VoiceprintService.modelDiskBytes)
+                : .notDownloaded
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if case .downloading = self.voiceprintModelStatus { return }
+                if self.voiceprintModelStatus != status {
+                    self.voiceprintModelStatus = status
+                }
+            }
         }
     }
 
@@ -1433,7 +1959,9 @@ final class TranscriptController: ObservableObject {
             let settings = diarizationSettings
             let llm = llmSettings
             let meetingsSnapshot = day == DayTime.dayKey(for: Date()) ? dayMeetings : []
+            let callBox = callActiveBox
             Task.detached(priority: .utility) { [weak self] in
+                var createdSummaries: [ConversationSummaryRecord] = []
                 if let chunk = try? store.chunk(id: chunkID) {
                     live.discardFinalized(before: chunk.endMS)
                     if state == .done, sentences > 0 {
@@ -1454,35 +1982,73 @@ final class TranscriptController: ObservableObject {
                             _ = try? store.reconcileOverlappingSegments(onDay: chunk.day)
                         }
                         let chunkMeetings = meetingsSnapshot.isEmpty ? CalendarContext().meetings(onDay: chunk.day) : meetingsSnapshot
-                        await Self.runAutoLLMEnhancements(
+                        createdSummaries = await Self.runAutoLLMEnhancements(
                             chunk: chunk,
                             store: store,
                             settings: llm,
-                            meetings: chunkMeetings
+                            meetings: chunkMeetings,
+                            isCallCurrentlyActive: callBox.isCallActive
                         )
                     }
                     _ = try? DayExporter.syncDay(chunk.day, from: store, speakerDiarization: settings.provider)
                     await MainActor.run { [weak self] in
                         self?.loadSpeakers()
-                        self?.reload()
+                        self?.scheduleReload()
+                        if let latest = createdSummaries.last {
+                            self?.showAutoSummaryBanner(latest)
+                        }
                     }
                 }
             }
         case .failed(_, let reason):
             log(.transcriptionFailed, reason)
+            scheduleReload()
         }
+    }
+
+    private func scheduleReload() {
         reloadWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.reload()
             self?.refreshPending()
         }
         reloadWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     private func refreshPending() {
-        failed = (try? store.transcriptCounts()[.failed]) ?? 0
+        let store = store
         let queue = queue
-        Task { pending = await queue.pendingCount() }
+        Task.detached(priority: .utility) { [weak self] in
+            let failedCount = (try? store.transcriptCounts()[.failed]) ?? 0
+            let pendingCount = await queue.pendingCount()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.failed != failedCount { self.failed = failedCount }
+                if self.pending != pendingCount { self.pending = pendingCount }
+            }
+        }
+    }
+}
+
+private final class CallActiveBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _provider: (@Sendable () -> Bool)?
+
+    var provider: (@Sendable () -> Bool)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _provider
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _provider = newValue
+        }
+    }
+
+    var isCallActive: Bool {
+        provider?() ?? false
     }
 }

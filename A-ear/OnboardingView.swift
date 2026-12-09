@@ -87,7 +87,7 @@ struct OnboardingView: View {
             .padding(.horizontal, 32)
             .padding(.vertical, 18)
         }
-        .frame(width: 580, height: 520)
+        .frame(width: 580, height: 560)
         .background(
             ZStack {
                 Color(nsColor: .windowBackgroundColor)
@@ -103,8 +103,13 @@ struct OnboardingView: View {
         )
         .onAppear {
             refreshMicStatus()
+        }
+        .task {
+            let loaded = await Task.detached(priority: .utility) {
+                KeychainSecret.load(account: LLMClient.keychainAccount) ?? ""
+            }.value
             if llmAPIKey.isEmpty {
-                llmAPIKey = KeychainSecret.load(account: LLMClient.keychainAccount) ?? ""
+                llmAPIKey = loaded
             }
         }
         .sheet(item: $enrollingSpeaker) { speaker in
@@ -137,22 +142,22 @@ struct OnboardingView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 featureRow(
+                    symbol: "waveform.and.person.filled",
+                    color: AearTheme.cerulean,
+                    title: "免费自动录制电脑通话并出纪要",
+                    detail: "自动监测微信语音、腾讯会议、飞书、钉钉、Zoom 与浏览器通话；戴耳机也能左轨「我」右轨「对方」双轨录清，挂断自动整理纪要，不惊动任何人。"
+                )
+                featureRow(
                     symbol: "lock.shield.fill",
                     color: Color(red: 0.16, green: 0.68, blue: 0.56),
                     title: "100% 本机离线处理",
-                    detail: "Silero 人声检测、离线语音转写、声纹识别全部在你的 Mac 本地运行，不传第三方云端。"
-                )
-                featureRow(
-                    symbol: "waveform.and.person.filled",
-                    color: AearTheme.cerulean,
-                    title: "开会双轨分声道录制",
-                    detail: "自动监测腾讯会议、飞书会议等通话，左声道录「我」、右声道录「对方」，戴耳机也能录清。"
+                    detail: "人声检测、离线语音转写、声纹识别全部在你的 Mac 本地运行，无需买会议软件会员，不传第三方云端。"
                 )
                 featureRow(
                     symbol: "wand.and.stars",
                     color: Color(red: 0.55, green: 0.38, blue: 0.92),
-                    title: "原生接入 AI Agent 记忆",
-                    detail: "自动维护本地时间线与 Agent Skill，随时让 AI 帮你回顾会议、提炼待办。"
+                    title: "支持「仅通话自动录」与桌面悬浮待办",
+                    detail: "平时可静默待命不录环境音，一接通话自动开录；挂断后自动提取待办与总结，随时回听原声。"
                 )
             }
             .padding(18)
@@ -165,15 +170,15 @@ struct OnboardingView: View {
     // MARK: - Step 1: Required Permissions & Offline Model
 
     private var permissionsStep: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text("授予必备权限")
                     .font(.system(size: 22, weight: .bold))
-                Text("只需要麦克风权限与 Apple 系统离线中文语言包即可开始工作。")
+                Text("允许麦克风、系统音频录制与离线语言包后，微信/线上通话也能双轨录清对方。")
                     .font(AearFont.callout)
                     .foregroundStyle(.secondary)
             }
-            .padding(.top, 8)
+            .padding(.top, 4)
 
             // Microphone card
             permissionRow(
@@ -181,7 +186,7 @@ struct OnboardingView: View {
                 title: "麦克风权限",
                 subtitle: micStatus == .authorized
                     ? "已授权，A-ear 可以安全收音（不影响蓝牙外放）"
-                    : "用于全天收音与本机离线转写",
+                    : "用于录制你的声音与离线转写",
                 isDone: micStatus == .authorized
             ) {
                 if micStatus == .denied || micStatus == .restricted {
@@ -199,6 +204,35 @@ struct OnboardingView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(AearTheme.cerulean)
+                }
+            }
+
+            // System audio capture permission card (for remote caller voice in calls)
+            permissionRow(
+                symbol: "headphones",
+                title: "仅系统音频录制（录清通话对方声音）",
+                subtitle: recorder.systemAudioTestMessage ?? "点右侧「授权 / 测试」放行后，微信/腾讯/飞书通话自动录下对方声音",
+                isDone: false
+            ) {
+                HStack(spacing: 6) {
+                    Button {
+                        recorder.testAndAuthorizeSystemAudio()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if recorder.isTestingSystemAudio {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(recorder.isTestingSystemAudio ? "检测中…" : "授权 / 测试")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AearTheme.cerulean)
+                    .disabled(recorder.isTestingSystemAudio)
+
+                    Button("隐私设置") {
+                        recorder.openSystemAudioPrivacySettings()
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
 
@@ -285,6 +319,29 @@ struct OnboardingView: View {
             .padding(.top, 8)
 
             VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("默认录音模式")
+                            .font(AearFont.bodyMedium)
+                        Text(recorder.settings.recordingMode.subtitle)
+                            .font(AearFont.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { recorder.settings.recordingMode },
+                        set: { recorder.setRecordingMode($0) }
+                    )) {
+                        ForEach(RecordingMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 175)
+                }
+
+                Divider().opacity(0.4)
+
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("同时录制电脑系统声音（双轨分声道）")
@@ -619,7 +676,7 @@ struct OnboardingView: View {
                 action()
             }
         }
-        .padding(16)
+        .padding(13)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 

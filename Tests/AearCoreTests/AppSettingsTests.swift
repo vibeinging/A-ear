@@ -31,4 +31,14 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(settings?.chunkSeconds, 600)
         XCTAssertEqual(settings?.retention, RetentionPolicy(days: 30))
     }
+
+    func testRecordingModeRoundTripAndBackwardDefault() throws {
+        let legacy = decode(#"{"startAtLogin":false}"#)
+        XCTAssertEqual(legacy?.recordingMode, .continuous)
+
+        var updated = AppSettings()
+        updated.recordingMode = .meetingsOnly
+        let data = try JSONEncoder().encode(updated)
+        XCTAssertEqual(decode(String(decoding: data, as: UTF8.self))?.recordingMode, .meetingsOnly)
+    }
 }

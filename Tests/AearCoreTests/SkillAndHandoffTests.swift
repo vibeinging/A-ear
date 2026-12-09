@@ -124,6 +124,12 @@ final class SkillAndHandoffTests: AearTestCase {
         XCTAssertTrue(skillText.contains(StorageLayout.applicationSupportDirectory.path))
         XCTAssertTrue(skillText.contains(StorageLayout.transcriptsDirectory.path))
         XCTAssertTrue(skillText.contains("aear_read.py"))
+        XCTAssertTrue(skillText.contains("正式会议纪要整理规范"))
+        XCTAssertTrue(skillText.contains("### 核心结论："))
+        XCTAssertTrue(skillText.contains("### 现有业务痛点梳理"))
+        XCTAssertTrue(skillText.contains("### 需求与落地路径规划"))
+        XCTAssertTrue(skillText.contains("### 后续行动安排"))
+        XCTAssertTrue(skillText.contains("## 待办"))
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: exported.readerScript.path))
 
         // Run the exported Python read-only script against our scratch SQLite database.

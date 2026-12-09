@@ -21,31 +21,32 @@ struct SettingsPane: View {
     @State private var copiedPairingCode = false
     @State private var showFullPairingCode = false
     @State private var showPairingQR = false
+    @State private var showMultiDeviceSync = false
     @State private var selectedTab: SettingsTab = .recording
 
     private enum SettingsTab: String, CaseIterable, Identifiable {
         case recording
         case intelligence
-        case sync
         case storage
+        case advanced
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
-            case .recording: return "录音与会议"
-            case .intelligence: return "声纹与 AI"
-            case .sync: return "多端同步"
-            case .storage: return "存储与诊断"
+            case .recording: return "录音与通话"
+            case .intelligence: return "AI 与声纹"
+            case .storage: return "存储与更新"
+            case .advanced: return "高级扩展"
             }
         }
 
         var symbol: String {
             switch self {
             case .recording: return "mic.fill"
-            case .intelligence: return "person.2.wave.2.fill"
-            case .sync: return "iphone.and.arrow.forward"
+            case .intelligence: return "sparkles"
             case .storage: return "externaldrive.fill"
+            case .advanced: return "puzzlepiece.extension"
             }
         }
     }
@@ -123,14 +124,15 @@ struct SettingsPane: View {
                     case .recording:
                         recordingCard
                     case .intelligence:
-                        retentionAndTranscriptionCard
-                        speakersCard
                         aiModelCard
-                    case .sync:
-                        lanSyncCard
+                        speakersCard
                     case .storage:
                         softwareUpdateCard
                         storageCard
+                        retentionAndTranscriptionCard
+                    case .advanced:
+                        SkillHubContent(recorder: controller, transcript: transcript)
+                        multiDeviceSyncSection
                         eventsCard
                     }
                 }
@@ -141,20 +143,22 @@ struct SettingsPane: View {
             }
         }
         .tint(AearTheme.cerulean)
-        .onAppear {
+        .task {
             controller.refreshInputDevices()
             transcript.refreshVoiceprintModelStatus()
             transcript.loadSpeakers()
-            if onlineAPIKey.isEmpty {
-                onlineAPIKey = KeychainSecret.load(account: OnlineDiarizer.keychainAccount) ?? ""
-            }
-            if llmAPIKey.isEmpty {
-                llmAPIKey = KeychainSecret.load(account: LLMClient.keychainAccount) ?? ""
-            }
             if updater.pendingOpenUpdateTab {
                 selectedTab = .storage
                 updater.pendingOpenUpdateTab = false
             }
+            let (loadedOnline, loadedLLM) = await Task.detached(priority: .utility) {
+                (
+                    KeychainSecret.load(account: OnlineDiarizer.keychainAccount) ?? "",
+                    KeychainSecret.load(account: LLMClient.keychainAccount) ?? ""
+                )
+            }.value
+            if onlineAPIKey.isEmpty { onlineAPIKey = loadedOnline }
+            if llmAPIKey.isEmpty { llmAPIKey = loadedLLM }
         }
         .onChange(of: updater.pendingOpenUpdateTab) { _, shouldOpen in
             if shouldOpen {
@@ -190,7 +194,7 @@ struct SettingsPane: View {
                     .font(AearFont.body)
                     .toggleStyle(.switch)
 
-                Text("使用你自己的 API Key（或本机 Ollama），在「Mac + Watch 重叠整合」时自动互补融合双端原话、修正同音错字，并在时间轴一键生成会议纪要与可回听待办。")
+                Text("使用你自己的 API Key（或本机 Ollama），在电脑通话挂断或日常对话结束后自动整理纪要、提取可回听待办，并支持同音错字智能纠错。")
                     .font(AearFont.meta)
                     .foregroundStyle(.secondary)
 
@@ -239,10 +243,15 @@ struct SettingsPane: View {
 
                                 Button(llmKeySaved ? "已保存" : "保存 Key") {
                                     let trimmed = llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if trimmed.isEmpty {
-                                        KeychainSecret.delete(account: LLMClient.keychainAccount)
-                                    } else {
-                                        KeychainSecret.save(trimmed, account: LLMClient.keychainAccount)
+                                    Task.detached(priority: .utility) {
+                                        if trimmed.isEmpty {
+                                            KeychainSecret.delete(account: LLMClient.keychainAccount)
+                                        } else {
+                                            KeychainSecret.save(trimmed, account: LLMClient.keychainAccount)
+                                        }
+                                        await MainActor.run {
+                                            transcript.refreshLLMReadiness()
+                                        }
                                     }
                                     llmKeySaved = true
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { llmKeySaved = false }
@@ -260,7 +269,12 @@ struct SettingsPane: View {
                             Button {
                                 let trimmed = llmAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !trimmed.isEmpty {
-                                    KeychainSecret.save(trimmed, account: LLMClient.keychainAccount)
+                                    Task.detached(priority: .utility) {
+                                        KeychainSecret.save(trimmed, account: LLMClient.keychainAccount)
+                                        await MainActor.run {
+                                            transcript.refreshLLMReadiness()
+                                        }
+                                    }
                                 }
                                 transcript.testLLMConnection(settings: controller.settings.llm, apiKey: trimmed)
                             } label: {
@@ -283,7 +297,7 @@ struct SettingsPane: View {
 
                         Divider().opacity(0.4)
 
-                        Toggle("Mac + Watch 重叠录音转写后自动 AI 融合纠错", isOn: setting(\.llm.autoOptimizeOverlaps))
+                        Toggle("多设备重叠录音转写后自动 AI 融合纠错", isOn: setting(\.llm.autoOptimizeOverlaps))
                             .font(AearFont.callout)
                             .toggleStyle(.switch)
 
@@ -312,11 +326,41 @@ struct SettingsPane: View {
         )
     }
 
-    private var lanSyncCard: some View {
+    private var multiDeviceSyncSection: some View {
         GlassCard(cornerRadius: 16, padding: 20) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showMultiDeviceSync.toggle() }
+                } label: {
+                    HStack(spacing: 10) {
+                        cardTitle("多端协同（iPhone / Apple Watch，可选）", symbol: "iphone.and.arrow.forward")
+                        Spacer()
+                        if controller.settings.lanSyncEnabled {
+                            Text("已开启 · 指纹 \(controller.lanFingerprint)")
+                                .font(AearFont.meta)
+                                .foregroundStyle(Color(red: 0.16, green: 0.68, blue: 0.56))
+                        }
+                        Image(systemName: showMultiDeviceSync ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showMultiDeviceSync {
+                    Divider().opacity(0.45)
+                    lanSyncBody
+                }
+            }
+        }
+    }
+
+    private var lanSyncBody: some View {
+        VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
-                    cardTitle("多端协同与安全同步（iPhone / Watch）", symbol: "lock.shield.fill")
+                    Text("局域网互传加密")
+                        .font(AearFont.bodyMedium)
                     Spacer()
                     if controller.settings.lanSyncEnabled {
                         HStack(spacing: 5) {
@@ -350,7 +394,7 @@ struct SettingsPane: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                         Button(showPairingQR ? "收起二维码" : "扫码配对") {
                             withAnimation(.easeInOut(duration: 0.18)) {
@@ -415,7 +459,6 @@ struct SettingsPane: View {
                      : "未检测到本机 iCloud Drive，外出录音将在回家连上同一 Wi-Fi 后通过局域网自动补传。")
                     .font(AearFont.meta)
                     .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -435,111 +478,165 @@ struct SettingsPane: View {
             VStack(alignment: .leading, spacing: 16) {
                 cardTitle("录音与收音设备", symbol: "mic.fill")
 
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("录音模式")
+                        .font(AearFont.bodyMedium)
+                    HStack(spacing: 10) {
+                        ForEach(RecordingMode.allCases, id: \.self) { mode in
+                            let selected = controller.settings.recordingMode == mode
+                            Button {
+                                controller.setRecordingMode(mode)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: mode == .continuous ? "waveform" : "phone.badge.waveform")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(selected ? AearTheme.cerulean : .secondary)
+                                        Text(mode.displayName)
+                                            .font(AearFont.calloutMedium)
+                                            .foregroundStyle(.primary)
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(AearTheme.cerulean)
+                                        }
+                                    }
+                                    Text(mode.subtitle)
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, minHeight: 84, alignment: .topLeading)
+                                .background(
+                                    selected ? AearTheme.ceruleanSoft.opacity(0.65) : Color.primary.opacity(0.035),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(selected ? AearTheme.cerulean : AearTheme.glassBorder, lineWidth: selected ? 1.4 : 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Divider().opacity(0.45)
+
                 Toggle("登录 Mac 时自动启动 A-ear", isOn: setting(\.startAtLogin))
                     .font(AearFont.body)
                     .toggleStyle(.switch)
 
-                Toggle("启动后自动开始录音", isOn: setting(\.startRecordingAtLaunch))
+                Toggle(controller.settings.recordingMode == .meetingsOnly ? "启动后自动进入通话监听状态" : "启动后自动开始录音", isOn: setting(\.startRecordingAtLaunch))
                     .font(AearFont.body)
                     .toggleStyle(.switch)
 
                 Divider().opacity(0.45)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Toggle("定时自动开启 / 暂停录音", isOn: Binding(
-                        get: { controller.settings.recordingSchedule.enabled },
-                        set: { val in
-                            controller.updateSettings { $0.recordingSchedule.enabled = val }
-                        }
-                    ))
-                    .font(AearFont.body)
-                    .toggleStyle(.switch)
-
-                    if controller.settings.recordingSchedule.enabled {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 8) {
-                                Text("生效日期")
-                                    .font(AearFont.meta)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button("工作日") {
-                                    controller.updateSettings { $0.recordingSchedule.weekdays = RecordingSchedule.workdays }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                Button("每天") {
-                                    controller.updateSettings { $0.recordingSchedule.weekdays = RecordingSchedule.everyDay }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                    if controller.settings.recordingMode == .meetingsOnly {
+                        Text("当前为「仅通话/开会时自动录」模式，全天候按需自动触发，无需设置定时排班。")
+                            .font(AearFont.meta)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Toggle("定时自动开启 / 暂停录音", isOn: Binding(
+                            get: { controller.settings.recordingSchedule.enabled },
+                            set: { val in
+                                controller.updateSettings { $0.recordingSchedule.enabled = val }
                             }
+                        ))
+                        .font(AearFont.body)
+                        .toggleStyle(.switch)
 
-                            HStack(spacing: 6) {
-                                ForEach([(2, "一"), (3, "二"), (4, "三"), (5, "四"), (6, "五"), (7, "六"), (1, "日")], id: \.0) { dayNum, label in
-                                    let selected = controller.settings.recordingSchedule.weekdays.contains(dayNum)
-                                    Button {
-                                        controller.updateSettings { settings in
-                                            if settings.recordingSchedule.weekdays.contains(dayNum) {
-                                                if settings.recordingSchedule.weekdays.count > 1 {
-                                                    settings.recordingSchedule.weekdays.remove(dayNum)
-                                                }
-                                            } else {
-                                                settings.recordingSchedule.weekdays.insert(dayNum)
-                                            }
-                                        }
-                                    } label: {
-                                        Text(label)
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(selected ? Color.white : Color.primary)
-                                            .frame(width: 32, height: 28)
-                                            .background(
-                                                selected ? AnyShapeStyle(AearTheme.cerulean) : AnyShapeStyle(Color.primary.opacity(0.07)),
-                                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            )
+                        if controller.settings.recordingSchedule.enabled {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 8) {
+                                    Text("生效日期")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("工作日") {
+                                        controller.updateSettings { $0.recordingSchedule.weekdays = RecordingSchedule.workdays }
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    Button("每天") {
+                                        controller.updateSettings { $0.recordingSchedule.weekdays = RecordingSchedule.everyDay }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                Spacer()
-                            }
 
-                            HStack(spacing: 12) {
                                 HStack(spacing: 6) {
-                                    Text("开始")
+                                    ForEach([(2, "一"), (3, "二"), (4, "三"), (5, "四"), (6, "五"), (7, "六"), (1, "日")], id: \.0) { dayNum, label in
+                                        let selected = controller.settings.recordingSchedule.weekdays.contains(dayNum)
+                                        Button {
+                                            controller.updateSettings { settings in
+                                                if settings.recordingSchedule.weekdays.contains(dayNum) {
+                                                    if settings.recordingSchedule.weekdays.count > 1 {
+                                                        settings.recordingSchedule.weekdays.remove(dayNum)
+                                                    }
+                                                } else {
+                                                    settings.recordingSchedule.weekdays.insert(dayNum)
+                                                }
+                                            }
+                                        } label: {
+                                            Text(label)
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                                .foregroundStyle(selected ? Color.white : Color.primary)
+                                                .frame(width: 32, height: 28)
+                                                .background(
+                                                    selected ? AnyShapeStyle(AearTheme.cerulean) : AnyShapeStyle(Color.primary.opacity(0.07)),
+                                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Spacer()
+                                }
+
+                                HStack(spacing: 12) {
+                                    HStack(spacing: 6) {
+                                        Text("开始")
+                                            .font(AearFont.meta)
+                                            .foregroundStyle(.secondary)
+                                        DatePicker("", selection: scheduleTimeBinding(\.startMinutes), displayedComponents: .hourAndMinute)
+                                            .labelsHidden()
+                                            .datePickerStyle(.compact)
+                                            .frame(width: 86)
+                                    }
+                                    Text("至")
                                         .font(AearFont.meta)
                                         .foregroundStyle(.secondary)
-                                    DatePicker("", selection: scheduleTimeBinding(\.startMinutes), displayedComponents: .hourAndMinute)
-                                        .labelsHidden()
-                                        .datePickerStyle(.compact)
-                                        .frame(width: 86)
+                                    HStack(spacing: 6) {
+                                        Text("结束")
+                                            .font(AearFont.meta)
+                                            .foregroundStyle(.secondary)
+                                        DatePicker("", selection: scheduleTimeBinding(\.endMinutes), displayedComponents: .hourAndMinute)
+                                            .labelsHidden()
+                                            .datePickerStyle(.compact)
+                                            .frame(width: 86)
+                                    }
+                                    Spacer()
+                                    Text(controller.settings.recordingSchedule.summaryText)
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(AearTheme.cerulean)
                                 }
-                                Text("至")
+
+                                Text("到点自动开录、结束自动暂停；非计划时段你仍可随时手动开启，本轮不会被强行打断。")
                                     .font(AearFont.meta)
                                     .foregroundStyle(.secondary)
-                                HStack(spacing: 6) {
-                                    Text("结束")
-                                        .font(AearFont.meta)
-                                        .foregroundStyle(.secondary)
-                                    DatePicker("", selection: scheduleTimeBinding(\.endMinutes), displayedComponents: .hourAndMinute)
-                                        .labelsHidden()
-                                        .datePickerStyle(.compact)
-                                        .frame(width: 86)
-                                }
-                                Spacer()
-                                Text(controller.settings.recordingSchedule.summaryText)
-                                    .font(AearFont.meta)
-                                    .foregroundStyle(AearTheme.cerulean)
                             }
-
-                            Text("到点自动开录、结束自动暂停；非计划时段你仍可随时手动开启，本轮不会被强行打断。")
+                            .padding(12)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        } else {
+                            Text("关闭时将全天持续录音；开启后可设为「工作日 09:00 – 20:00」等定时段。")
                                 .font(AearFont.meta)
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(12)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    } else {
-                        Text("关闭时将全天持续录音；开启后可设为「工作日 09:00 – 20:00」等定时段。")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -553,7 +650,7 @@ struct SettingsPane: View {
                         .font(AearFont.mono)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -580,7 +677,7 @@ struct SettingsPane: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(AearTheme.glassBorder, lineWidth: 1))
                         }
                     }
@@ -595,38 +692,12 @@ struct SettingsPane: View {
                         }
                     }
 
-                    // Real-time input level test bar so the user can immediately verify which mic hears them.
-                    HStack(spacing: 12) {
-                        Text("当前收音电平")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
-                        InputLevelMeter(
-                            level: controller.currentLevel,
-                            isRecording: controller.status == .recording && !controller.isAudioStalled
-                        )
-                        if controller.status == .recording, controller.isAudioStalled {
-                            Text("无输入信号")
-                                .font(AearFont.metaMedium)
-                                .foregroundStyle(.orange)
-                                .lineLimit(1)
-                        } else {
-                            Text(controller.status == .recording ? (controller.deviceName.isEmpty ? "无设备" : controller.deviceName) : "未在录音")
-                                .font(AearFont.meta)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.top, 2)
-
-                    if controller.status == .recording, controller.isAudioStalled {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text("「\(controller.deviceName)」没有送来声音：蓝牙音频流可能已断流或麦克风已休眠，请重连设备或改用 USB 接收器。")
-                                .font(AearFont.meta)
-                                .foregroundStyle(.orange)
-                        }
-                    }
+                    // Real-time input level test bar isolated into its own leaf view.
+                    SettingsInputMeterSection(
+                        meter: controller.meter,
+                        isRecording: controller.status == .recording,
+                        deviceName: controller.deviceName
+                    )
 
                     Divider().opacity(0.45)
 
@@ -652,39 +723,68 @@ struct SettingsPane: View {
                     }
 
                     if controller.settings.systemAudioMode != .off {
-                        HStack(spacing: 8) {
-                            if let error = controller.systemAudioError {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                Text(error)
-                                    .font(AearFont.meta)
-                                    .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                if let error = controller.systemAudioError {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    Text(error)
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.orange)
+                                } else if controller.isSystemAudioActive {
+                                    Circle()
+                                        .fill(AearTheme.cerulean)
+                                        .frame(width: 7, height: 7)
+                                    if let meeting = controller.activeMeeting {
+                                        Text("检测到正在「\(meeting.app.displayName)」中 · 已自动混录对方声音")
+                                            .font(AearFont.meta)
+                                            .foregroundStyle(AearTheme.cerulean)
+                                    } else {
+                                        Text("正在混录电脑系统声音（已排除 A-ear 自身回放）")
+                                            .font(AearFont.meta)
+                                            .foregroundStyle(AearTheme.cerulean)
+                                    }
+                                } else if controller.settings.systemAudioMode == .autoInMeeting {
+                                    Image(systemName: "waveform.badge.magnifyingglass")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                    Text("自动监测已开启 · 腾讯/飞书/微信语音/FaceTime 等通话时自动双轨录制")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.secondary)
+                                }
                                 Spacer()
+                            }
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    controller.testAndAuthorizeSystemAudio()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        if controller.isTestingSystemAudio {
+                                            ProgressView().controlSize(.mini)
+                                        }
+                                        Text(controller.isTestingSystemAudio ? "正在检测…" : "授权 / 测试系统声音")
+                                            .font(AearFont.metaMedium)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(AearTheme.cerulean)
+                                .controlSize(.small)
+                                .disabled(controller.isTestingSystemAudio)
+
                                 Button("打开隐私设置") {
                                     controller.openSystemAudioPrivacySettings()
                                 }
                                 .font(AearFont.metaMedium)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
-                            } else if controller.isSystemAudioActive {
-                                Circle()
-                                    .fill(AearTheme.cerulean)
-                                    .frame(width: 7, height: 7)
-                                if let meeting = controller.activeMeeting {
-                                    Text("检测到正在「\(meeting.app.displayName)」中 · 已自动混录对方声音")
-                                        .font(AearFont.meta)
-                                        .foregroundStyle(AearTheme.cerulean)
-                                } else {
-                                    Text("正在混录电脑系统声音（已排除 A-ear 自身回放）")
-                                        .font(AearFont.meta)
-                                        .foregroundStyle(AearTheme.cerulean)
-                                }
-                            } else if controller.settings.systemAudioMode == .autoInMeeting {
-                                Image(systemName: "waveform.badge.magnifyingglass")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                Text("自动监测已开启 · 腾讯/飞书/微信语音/FaceTime 等通话时自动双轨录制")
+                            }
+
+                            if let message = controller.systemAudioTestMessage {
+                                Text(message)
                                     .font(AearFont.meta)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(controller.systemAudioError == nil ? Color.secondary : Color.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
@@ -1404,9 +1504,6 @@ struct SettingsPane: View {
                     HStack {
                         cardTitle("运行诊断与最近事件", symbol: "list.bullet.rectangle")
                         Spacer()
-                        Text("\(controller.events.count) 条")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
                         Image(systemName: showEvents ? "chevron.up" : "chevron.down")
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
@@ -1417,31 +1514,7 @@ struct SettingsPane: View {
 
                 if showEvents {
                     Divider().opacity(0.45)
-                    if controller.events.isEmpty {
-                        Text("还没有事件记录")
-                            .font(AearFont.callout)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(controller.events.prefix(30)) { event in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 8) {
-                                        Text(Self.clock.string(from: Date(timeIntervalSince1970: Double(event.timeMS) / 1000)))
-                                            .font(AearFont.mono)
-                                            .foregroundStyle(.secondary)
-                                        Text(event.kind.label)
-                                            .font(AearFont.calloutMedium)
-                                    }
-                                    if !event.message.isEmpty {
-                                        Text(event.message)
-                                            .font(AearFont.meta)
-                                            .foregroundStyle(.secondary)
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    SettingsEventsList(eventLog: controller.eventLog)
                 }
             }
         }
@@ -1610,5 +1683,87 @@ private struct FlowSpeakerList: View {
         if counts.enrolled > 0 { parts.append("录入 \(counts.enrolled) 段") }
         if counts.labelled > 0 { parts.append("标注 \(counts.labelled) 句") }
         return "已学声纹（\(parts.joined(separator: " + "))）"
+    }
+}
+
+private struct SettingsInputMeterSection: View {
+    @ObservedObject var meter: AudioMeterState
+    let isRecording: Bool
+    let deviceName: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Text("当前收音电平")
+                    .font(AearFont.meta)
+                    .foregroundStyle(.secondary)
+                InputLevelMeter(
+                    level: meter.currentLevel,
+                    isRecording: isRecording && !meter.isAudioStalled
+                )
+                if isRecording, meter.isAudioStalled {
+                    Text("无输入信号")
+                        .font(AearFont.metaMedium)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                } else {
+                    Text(isRecording ? (deviceName.isEmpty ? "无设备" : deviceName) : "未在录音")
+                        .font(AearFont.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.top, 2)
+
+            if isRecording, meter.isAudioStalled {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("「\(deviceName)」没有送来声音：蓝牙音频流可能已断流或麦克风已休眠，请重连设备或改用 USB 接收器。")
+                        .font(AearFont.meta)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+        .onAppear { meter.beginObserving() }
+        .onDisappear { meter.endObserving() }
+    }
+}
+
+private struct SettingsEventsList: View {
+    @ObservedObject var eventLog: EventLogState
+
+    private static let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    var body: some View {
+        if eventLog.events.isEmpty {
+            Text("还没有事件记录")
+                .font(AearFont.callout)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(eventLog.events.prefix(30)) { event in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(Self.clock.string(from: Date(timeIntervalSince1970: Double(event.timeMS) / 1000)))
+                                .font(AearFont.mono)
+                                .foregroundStyle(.secondary)
+                            Text(event.kind.label)
+                                .font(AearFont.calloutMedium)
+                        }
+                        if !event.message.isEmpty {
+                            Text(event.message)
+                                .font(AearFont.meta)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -184,7 +184,27 @@ final class EndToEndFeatureTests: XCTestCase {
 
     func testMeetingDetectorLiveCoreAudioScan() {
         _ = MeetingDetector.detectActiveMeeting()
-        XCTAssertTrue(true)
+        XCTAssertEqual(MeetingApp.match(bundleID: "com.tencent.xinWeChat", executablePath: "/Applications/WeChat.app/Contents/MacOS/WeChat"), .weChat)
+        XCTAssertEqual(MeetingApp.match(bundleID: "com.tencent.xinWeChat.xplayer", executablePath: "/Applications/WeChat.app/Contents/MacOS/XPlayer.app/Contents/MacOS/XPlayer"), .weChat)
+        XCTAssertEqual(MeetingApp.match(bundleID: "com.tencent.flue.WeChatAppEx", executablePath: "/Applications/WeChat.app/Contents/MacOS/WeChatAppEx.app/Contents/MacOS/WeChatAppEx"), .weChat)
+    }
+
+    func testSystemAudioMixerTracksNonZeroSignal() {
+        let mixer = SystemAudioMixer()
+        XCTAssertFalse(mixer.hasNonZeroAudio)
+        mixer.setActive(true)
+
+        let zeros: [Float] = [0, 0, 0, 0]
+        zeros.withUnsafeBufferPointer { mixer.push($0.baseAddress!, count: $0.count) }
+        XCTAssertFalse(mixer.hasNonZeroAudio)
+
+        let tone: [Float] = [0.0, 0.25, -0.5, 0.1]
+        tone.withUnsafeBufferPointer { mixer.push($0.baseAddress!, count: $0.count) }
+        XCTAssertTrue(mixer.hasNonZeroAudio)
+        XCTAssertEqual(mixer.recentPeak, 0.5, accuracy: 1e-4)
+
+        mixer.setActive(false)
+        XCTAssertFalse(mixer.hasNonZeroAudio)
     }
 
     func testAgentSkillPythonReadsVoiceAndQuickNotes() throws {
@@ -219,5 +239,84 @@ final class EndToEndFeatureTests: XCTestCase {
         XCTAssertEqual(proc.terminationStatus, 0)
         XCTAssertTrue(output.contains("[我的速记] 记得带上双轨测试报告"), "Expected note in output: \(output)")
         XCTAssertTrue(output.contains("明天上午十点评审新方案"), "Expected voice transcript in output: \(output)")
+    }
+
+    func testChunkWriterBufferedFlushAndClosePreservesExactFrames() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("aear-writer-buf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let liveURL = tmp.appendingPathComponent("120000.pcm.caf")
+        let writer = try ChunkWriter(url: liveURL, channels: 2)
+        let fmt = AudioSettings.pcmFormat(channels: 2)
+        let batchFrames: AVAudioFrameCount = 1_360 // ~85 ms @ 16 kHz
+        var totalFramesWritten: Int64 = 0
+
+        for step in 0..<45 { // ~3.825 s -> crosses 3 s auto-flush threshold + tail flush in close()
+            let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: batchFrames))
+            buf.frameLength = batchFrames
+            let channels = try XCTUnwrap(buf.floatChannelData)
+            for i in 0..<Int(batchFrames) {
+                let sample = Float(sin(Double(step * Int(batchFrames) + i) * 0.05)) * 0.25
+                channels[0][i] = sample
+                channels[1][i] = -sample
+            }
+            try writer.write(buf)
+            totalFramesWritten += Int64(batchFrames)
+        }
+
+        XCTAssertEqual(writer.framesWritten, totalFramesWritten)
+        let byteCount = writer.close()
+        XCTAssertGreaterThan(byteCount, 0)
+
+        let readBack = try AVAudioFile(forReading: liveURL)
+        XCTAssertEqual(readBack.processingFormat.channelCount, 2)
+        XCTAssertEqual(readBack.length, totalFramesWritten)
+
+        let compressed = try ChunkTranscoder.compress(liveURL: liveURL)
+        let compressedFile = try AVAudioFile(forReading: compressed)
+        XCTAssertEqual(compressedFile.processingFormat.channelCount, 2)
+        XCTAssertGreaterThan(compressedFile.length, 0)
+    }
+
+    func testMeetingDetectorMatchesKnownAppsFast() {
+        XCTAssertNil(MeetingApp.match(bundleID: "com.apple.Safari", executablePath: "/Applications/Safari.app/Contents/MacOS/Safari"))
+        XCTAssertEqual(MeetingApp.match(bundleID: "com.tencent.xinWeChat", executablePath: ""), .weChat)
+        XCTAssertEqual(MeetingApp.match(bundleID: "com.tencent.flue.WeChatAppEx", executablePath: ""), .weChat)
+        XCTAssertEqual(MeetingApp.match(bundleID: "com.tencent.meeting", executablePath: ""), .tencentMeeting)
+        _ = MeetingDetector.detectActiveMeeting()
+    }
+
+    func testSpeechEngineSupportsSFSpeechRecognizerFallback() async {
+        let locale = Locale(identifier: "zh-CN")
+        XCTAssertNotNil(SpeechEngine.makeSFSpeechRecognizer(for: locale))
+        let status = await SpeechEngine.status(for: locale)
+        XCTAssertTrue(status.sfSpeechRecognizer.supported)
+        XCTAssertTrue(status.sfSpeechRecognizer.installed)
+    }
+
+    func testSFSpeechWindowSlicingSplitsLongContinuousSpeechAtPause() {
+        let speech = [SpeechSpan(startMS: 1_000, endMS: 100_000)]
+        let pauses = [
+            PauseSpan(startMS: 38_000, endMS: 40_000),
+            PauseSpan(startMS: 79_000, endMS: 81_000),
+        ]
+        let windows = SpeechEngine.buildSFSpeechWindows(
+            speech: speech,
+            pauses: pauses,
+            durationMS: 120_000,
+            skipsSilent: true,
+            maxWindowMS: 45_000
+        )
+        XCTAssertEqual(windows.count, 3)
+        XCTAssertEqual(windows[0].startMS, 700)
+        XCTAssertEqual(windows[0].endMS, 39_000)
+        XCTAssertEqual(windows[1].startMS, 39_000)
+        XCTAssertEqual(windows[1].endMS, 80_000)
+        XCTAssertEqual(windows[2].startMS, 80_000)
+        XCTAssertEqual(windows[2].endMS, 100_400)
+        for win in windows {
+            XCTAssertLessThanOrEqual(win.endMS - win.startMS, 45_000)
+        }
     }
 }

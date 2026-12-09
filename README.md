@@ -4,14 +4,19 @@
 
 # A-ear
 
-**帮你记住每天聊过的事，自动整理纪要和待办**  
-所有录音、文字和声纹**只保存在你自己的电脑里**，免费开源、无需账号、零云端上传。
+**免费替代付费会议纪要：自动监测微信语音 / 腾讯会议 / 飞书 / 钉钉 / Zoom / 浏览器通话**  
+戴耳机也能**左轨录「我」、右轨录「对方」**双轨录清，挂断自动整理纪要和待办；不需主持人权限、不弹窗广播「正在录制」，  
+所有录音、文字和声纹**100% 只保存在你自己的 Mac 里**，免费开源、无需账号、零云端上传。
 
-<h3>👉 <a href="https://github.com/vibeinging/A-ear/releases">点这里前往下载 Mac 安装包（已通过苹果官方公证）</a></h3>
+<h3>
+  🌐 <a href="https://vibeinging.github.io/A-ear/">访问官方网站（在线交互预览 &amp; 一键下载）</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  👉 <a href="https://github.com/vibeinging/A-ear/releases">GitHub Releases 下载安装包（已通过 Apple 官方公证）</a>
+</h3>
 
 <p>
-  <code>macOS 26+ · iPhone · Apple Watch</code> &nbsp;|&nbsp;
-  <a href="https://github.com/vibeinging/A-ear/releases">查看最新版本</a> &nbsp;|&nbsp;
+  <code>macOS 14.0+（Apple Silicon &amp; Intel 原生支持）</code> &nbsp;|&nbsp;
+  <a href="https://github.com/vibeinging/A-ear/releases/latest">最新版 v0.1.3（通用版 &amp; Intel 专享版）</a> &nbsp;|&nbsp;
   <code>100% 仅存本机</code> &nbsp;|&nbsp;
   <a href="LICENSE">MIT 免费开源</a>
 </p>
@@ -24,11 +29,11 @@
 
 ## 界面预览
 
-### 1. 时间轴与自动纪要
-每天说过的话自动按场景整理成卡片：谁说的清清楚楚，聊完自动出总结和要点；点击任意一句右边的蓝色时间，立刻**回听当时原声**。
+### 1. 双栏记录阅读器与自动纪要
+每天说过的话自动按场次整理：左侧清晰列出每场通话与面谈，自动折叠环境零碎片段；右侧把 **AI 纪要与待办置顶**，下方展示带说话人标签的逐字稿——点击任意一句右侧蓝色时间立刻**回听当时原声**，随时按 **`⌘K`** 秒搜历史记忆。
 
 <p align="center">
-  <img src="assets/screenshots/mac-timeline.png" width="820" alt="A-ear Mac 时间轴与对话总结界面" />
+  <img src="assets/screenshots/mac-timeline.png" width="820" alt="A-ear Mac 双栏记录阅读器与对话总结界面" />
 </p>
 
 ### 2. 待办清单 & 桌面顶部悬浮条
@@ -47,18 +52,19 @@
   </tr>
 </table>
 
-### 3. 离开电脑也能记：iPhone & Apple Watch
-出门开会、路上想到什么，手表和手机随时悄悄录（Apple Watch 支持**纯黑时钟隐蔽模式**，省电不亮眼），回到 Mac 边上通过局域网加密传回电脑整理。
+### 3. 两种录音模式：按需「仅通话自动录」或「全天持续记忆」
+- **📞 仅通话 / 开会时自动录（推荐隐私党）**：平时静默待命、几乎零 CPU 占用且不开麦；一旦检测到微信语音、腾讯会议、飞书、Zoom、FaceTime 或浏览器通话开始，自动切入双轨录音并实时显示 **「我 / 对方」双轨电平**，挂断自动停录并在 30 秒后出纪要；待命时也可随时点「临时录一段」快速记录线下沟通。
+- **🕰️ 全天持续记忆（可选伴侣端）**：平时记录身边面谈讨论，Mac 端完全独立可用；若需离开电脑续录，可自行用 Xcode 编译安装开源的 iPhone / Apple Watch 伴侣端（Watch 支持**纯黑时钟隐蔽模式**，`DEVELOPMENT_TEAM=<你的TeamID> scripts/ios.sh`），回 Mac 局域网加密自动汇聚。
 
 <table>
   <tr>
     <td width="34%" align="center">
       <img src="assets/screenshots/ios-timeline.png" width="240" alt="iPhone 端时间轴界面" />
-      <br /><sub><b>iPhone 伴侣端</b>（本机离线转写 + 自动同步给 Mac）</sub>
+      <br /><sub><b>iPhone 伴侣端</b>（可选自编译 · 本机离线转写 + 自动同步给 Mac）</sub>
     </td>
     <td width="66%" align="center">
       <img src="assets/screenshots/watch-modes.png" alt="Apple Watch 待机、录音中与纯黑息屏界面" />
-      <br /><sub><b>Apple Watch 端</b>（省电录制 · 一键打标记 · 垂腕纯黑隐蔽模式）</sub>
+      <br /><sub><b>Apple Watch 端</b>（可选自编译 · 省电录制 · 一键打标记 · 垂腕纯黑隐蔽模式）</sub>
     </td>
   </tr>
 </table>
@@ -67,26 +73,30 @@
 
 ## 它能帮你做什么？
 
-- **🎧 戴耳机开会也能录清双方**  
-  打开腾讯会议、飞书、微信语音、Zoom 或 FaceTime 时会自动察觉并双轨录制——电脑里的声音和你的麦克风分开记录，再也不怕戴着耳机录不到对方说话。
+- **🎧 免费替代收费会议纪要，戴耳机也能双轨录清双方**  
+  无需主持人权限、不装虚拟声卡、不向参会方弹窗广播：打开微信语音、腾讯会议、飞书、钉钉、Zoom、Teams、FaceTime 或浏览器 WebRTC 会议时自动监测，左声道录「我」、右声道录「对方」，在菜单栏实时看到双方波形，挂断自动停止并出总结。
+- **🔇 支持「仅通话自动录」与「全天持续记忆」一键平滑切换**  
+  不希望平时一直开着麦克风？在菜单栏点一下即可切到 **「仅通话自动录」**——平时静默待命零录音（稳态 CPU 接近 `0%`），通话一来自动双轨开录，也支持随时「临时录一段」。
+- **💻 全面支持 Apple Silicon（M1–M4）与 Intel Mac（macOS 14.0+）**  
+  全面兼容 **macOS 14 Sonoma / macOS 15 Sequoia / macOS 26 Tahoe** 及以上系统；同时提供 **Universal 通用安装包** 与体积更精简的 **Intel 专享安装包（`x86_64`）**，Intel 芯片自动无缝切换苹果原生语音识别与流式实时字幕。
 - **🗣️ 8 秒记住你的声音，不怕办公室旁人吵**  
-  对着电脑自然念一句 8 秒小短句后，A-ear 就会记住你的声音。旁边其他同事聊天、没有你参与的对话会自动标为「**旁听**」，不会生成一堆别人的待办塞进你的清单里。
-- **✨ 聊完自动总结要点和待办（省心不乱花钱）**  
-  接入你自己的 AI 模型（支持 DeepSeek、OpenAI、豆包，或你自己电脑里免费跑的本机模型）后，只有在一场通话挂断或对话彻底结束并安静几分钟后才会总结一次，平时闲聊不乱发请求、不浪费额度。
-- **📝 想到什么随手记（`⌥⌘N`）**  
-  在电脑任何界面按下 `Option + Command + N`，都会弹出一个轻量输入框，记下来的灵感会自动贴在对应的那场对话上，一起进入总结。
-- **🤖 随时让你的 AI 助手翻看历史记忆**  
-  点一下右上角「导出 Skill」，以后直接问你的 AI 助手：*“帮我看看今天下午开会说了什么，我答应了哪些事、在几点说的？”* 它就能自己翻阅当天和历史记录回答你。
+  在「全天持续记忆」模式下，对着电脑念一句 8 秒小短句创建本机声纹后，旁边同事闲聊、没有你参与的对话会自动标为「**旁听**」，不污染你的待办清单。
+- **✨ 挂断自动总结要点和待办（省心不乱花钱）**  
+  接入你自己的 AI 模型（支持 DeepSeek、OpenAI、豆包，或本机免费运行的 Ollama / ModelDock）后，通话挂断 30 秒或线下对话结束安静几分钟后才总结 1 次，不乱消耗 Token。
+- **📝 想到什么随手记（`⌥⌘N`）& `⌘K` 全局秒搜 & AI Agent 记忆导出**  
+  任意界面按 `Option + Command + N` 快速批注，会自动归入正在进行的通话总结；主窗口按 `⌘K` 全局检索任意历史对话；一键导出 `a-ear` Agent Skill 还能让你的 AI 助手直接只读翻阅历史会议与原话。
 
 ---
 
 ## 3 步轻松上手
 
-1. **下载安装**：前往 [GitHub Releases](https://github.com/vibeinging/A-ear/releases) 下载最新 `A-ear-xxx.dmg`（已通过苹果官方签名和公证），双击后把 **A-ear** 拖进「应用程序」。
-2. **点几下完成引导**：首次打开跟着窗口提示操作——允许麦克风与语音识别、下载苹果系统自带的免费离线中文语音包、再自然念一句 8 秒小短句让它记住你的声音。
-3. **平时不用管它**：之后它会安静停在屏幕最上方菜单栏里，按你设定的工作时间自动开始/暂停，录完的纯静音片段会自动删掉节省硬盘空间。
-   - **常用快捷键**：`⌥⌘R` 开始/暂停录音 · `⌥⌘N` 随时记一笔速记
-   - **后续升级**：在「设置 → 存储与诊断 → 软件更新」点「检查更新」即可一键升级重启。
+1. **下载安装**：前往 [官方网站](https://vibeinging.github.io/A-ear/) 或 [GitHub Releases](https://github.com/vibeinging/A-ear/releases) 下载最新安装包（均已通过 Apple 官方签名和公证），双击后把 **A-ear** 拖进「应用程序」：
+   - **通用版（推荐 M1–M4 / Intel 通用）**：`A-ear-0.1.3.dmg`（12.1 MB）
+   - **Intel 专享轻量版（仅 `x86_64`）**：`A-ear-0.1.3-intel-x86_64.dmg`（7.2 MB）
+2. **点几下完成授权**：首次打开跟着窗口提示操作——允许**麦克风**、点一下**「授权 / 测试」放行「仅系统音频录制」**（用来录微信/腾讯会议等对方声音，无需屏幕画面录制权限）、再选你喜欢的模式（**「仅通话/开会时自动录」** 或 **「全天持续录音」**）。
+3. **打一通语音试试**：接通微信语音或会议后，菜单栏和侧边栏会实时显示 **「我 / 对方」双轨电平**；挂断后自动停止并生成纪要与悬浮待办，点击蓝色时间即可回听原声。
+   - **常用快捷键**：`⌘K` 全局搜索 · `⌥⌘R` 开始/暂停录音 · `⌥⌘N` 随时记一笔速记
+   - **后续升级**：应用会自动按芯片架构静默检测更新，也可在「设置 → 存储与更新 → 软件更新」一键升级重启。
 
 ---
 
@@ -115,9 +125,17 @@
 </details>
 
 <details>
-<summary><b>3. 需要电脑是什么系统？需要付费买大模型吗？</b></summary>
+<summary><b>3. 需要电脑是什么系统？Intel 芯片的 Mac 支持吗？需要付费买大模型吗？</b></summary>
 
-需要 **macOS 26.0 及以上版本**（用到了苹果最新的离线语音识别和系统音采集能力）。最核心的**录音、转文字、搜索、声纹区分和原声回听完全免费且离线可用**；只有“自动总结纪要和提炼待办”才需要接一个大模型（可以用自己电脑本地部署的模型，也可以接按量计费极便宜的 API）。
+支持 **macOS 14.0（Sonoma）、macOS 15（Sequoia）、macOS 26（Tahoe）及以上版本**，原生兼容 **Apple Silicon（M1–M4）与 Intel（`x86_64`）全系 Mac**（其中无虚拟声卡的双轨系统音频通话录制需 macOS 14.2+）。  
+最核心的**录音、语音转文字、实时字幕、全文搜索、声纹区分和原声回听完全免费**；只有“自动总结纪要和提炼待办”才需要接一个大模型（可以用本机免费的 Ollama / ModelDock，也可以接按量计费极便宜的 API）。
+
+</details>
+
+<details>
+<summary><b>4. iPhone 和 Apple Watch 伴侣端在哪里下载？必须安装吗？</b></summary>
+
+**不是必须的**——Mac 版完全独立可用。iPhone 与 Apple Watch 是可选的开源伴侣端，暂未上架 App Store，需克隆仓库后用 Xcode 自签名编译安装到自己的真机（`DEVELOPMENT_TEAM=<你的TeamID> scripts/ios.sh`）。
 
 </details>
 
@@ -127,30 +145,31 @@
 <summary><b>🛠️ 开发者文档（目录结构 / 本地编译 / 测试 / 公证发版 / Agent Skill CLI）</b></summary>
 
 ### 目录结构
-- `Sources/AearCore/`：纯核心业务层（SQLite 存储、情景切分、日导出、Skill 导出、LLM 客户端、局域网安全、iCloud 中转、`ReleaseUpdater`）
-- `Sources/AearAudio/`：音频与端侧 ML（CoreAudio `AUHAL`、`SystemAudioTap`、`MeetingDetector`、CoreML Silero VAD、`CAM++` 声纹、`SpeechEngine`、`LanSyncServer`）
-- `Sources/aearctl/`：命令行批处理与演示数据工具（`demo-seed` / `transcribe` / `voiceprints`）
-- `A-ear/`：macOS 菜单栏 App、时间轴、待办清单、桌面悬浮待办条与自动更新控制器
-- `A-ear-iOS/` & `A-ear-Watch/`：iPhone 与 Apple Watch 伴侣端
-- `Tests/`：XCTest 单元测试（`AearCoreTests` + `AearAudioTests`）
+- `Sources/AearCore/`：纯核心业务层（WAL 双连接 SQLite 存储、情景切分、日导出、Skill 导出、LLM 客户端、局域网安全、iCloud 中转、按架构匹配的 `ReleaseUpdater`）
+- `Sources/AearAudio/`：音频与端侧 ML（CoreAudio `AUHAL`、`SystemAudioTap`、`MeetingDetector`、缓冲写盘 `ChunkWriter`、CoreML Silero VAD、`CAM++` 声纹、多引擎 `SpeechEngine`、`LiveTranscriber`、`LanSyncServer`）
+- `Sources/aearctl/`：命令行批处理与演示数据工具（`probe` / `demo-seed` / `transcribe` / `drain` / `export-skill`）
+- `A-ear/`：macOS 菜单栏 App、双栏记录阅读器、待办清单、桌面悬浮待办条与自动更新控制器
+- `A-ear-iOS/` & `A-ear-Watch/`：iPhone 与 Apple Watch 可选开源伴侣端
+- `website/`：官方网站源码（通过 `.github/workflows/pages.yml` 自动部署到 GitHub Pages）
+- `Tests/`：XCTest 单元测试（`AearCoreTests` + `AearAudioTests`，共 185 项测试）
 - `scripts/`：开发构建（`app.sh`）、真机调试（`ios.sh`）、CLI（`cli.sh`）与公证发版脚本（`release.sh`）
 
 ### 环境要求与常用命令
 
-需要 Xcode 26+、`xcodegen`（`brew install xcodegen`）和 `gh`（发布时用）。
+需要 Xcode 16+ / 26+、`xcodegen`（`brew install xcodegen`）和 `gh`（发布时用）。
 
 ```zsh
-# 运行全部单元测试
+# 运行全部单元测试（185 项）
 swift test
 
 # 生成 Xcode 工程并运行 macOS App（经 LaunchServices 启动以确保 TCC 权限归属正确）
 scripts/app.sh
 
 # 编译安装 iPhone + Apple Watch 伴侣端到已连接真机
-scripts/ios.sh
+DEVELOPMENT_TEAM=<你的TeamID> scripts/ios.sh
 
-# 打包、Apple 公证、生成 SHA-256 并发布 GitHub Release（可选在 scripts/.env.local 配置 DEVELOPMENT_TEAM / NOTARY_PROFILE）
-VERSION=0.2.0 scripts/release.sh --notarize --publish
+# 同时构建并公证 Universal 通用包与纯 Intel (x86_64) 包（可选加 --publish 自动发布 GitHub Release）
+scripts/release.sh --notarize --also-intel
 ```
 
 ### Agent Skill 命令行工具

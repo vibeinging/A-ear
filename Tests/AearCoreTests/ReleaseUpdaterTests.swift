@@ -162,4 +162,53 @@ final class ReleaseUpdaterTests: XCTestCase {
         let wrongHex = String(repeating: "0", count: 64)
         XCTAssertFalse(try ReleaseUpdateChecker.verifySHA256(fileURL: fileURL, expectedText: "\(wrongHex)  A-ear-0.2.0.dmg"))
     }
+
+    func testParseLatestReleaseSelectsDMGByArchitecture() throws {
+        // Intel DMG is listed BEFORE universal DMG (matching ASCII order '-' < '.')
+        let json = """
+        {
+          "tag_name": "v0.1.3",
+          "name": "A-ear v0.1.3",
+          "html_url": "https://github.com/vibeinging/A-ear/releases/tag/v0.1.3",
+          "draft": false,
+          "assets": [
+            {
+              "name": "A-ear-0.1.3-intel-x86_64.dmg",
+              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3-intel-x86_64.dmg",
+              "size": 8000000
+            },
+            {
+              "name": "A-ear-0.1.3-intel-x86_64.dmg.sha256",
+              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3-intel-x86_64.dmg.sha256",
+              "size": 95
+            },
+            {
+              "name": "A-ear-0.1.3.dmg",
+              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg",
+              "size": 12000000
+            },
+            {
+              "name": "A-ear-0.1.3.dmg.sha256",
+              "browser_download_url": "https://github.com/vibeinging/A-ear/releases/download/v0.1.3/A-ear-0.1.3.dmg.sha256",
+              "size": 82
+            }
+          ]
+        }
+        """
+        let data = Data(json.utf8)
+
+        let armResult = try ReleaseUpdateChecker.parseLatestRelease(from: data, currentVersion: "0.1.2", preferredArchitecture: "arm64")
+        guard case .updateAvailable(let armInfo) = armResult else {
+            return XCTFail("Expected updateAvailable for arm64")
+        }
+        XCTAssertEqual(armInfo.dmgAssetName, "A-ear-0.1.3.dmg")
+        XCTAssertEqual(armInfo.sha256DownloadURL?.lastPathComponent, "A-ear-0.1.3.dmg.sha256")
+
+        let intelResult = try ReleaseUpdateChecker.parseLatestRelease(from: data, currentVersion: "0.1.2", preferredArchitecture: "x86_64")
+        guard case .updateAvailable(let intelInfo) = intelResult else {
+            return XCTFail("Expected updateAvailable for x86_64")
+        }
+        XCTAssertEqual(intelInfo.dmgAssetName, "A-ear-0.1.3-intel-x86_64.dmg")
+        XCTAssertEqual(intelInfo.sha256DownloadURL?.lastPathComponent, "A-ear-0.1.3-intel-x86_64.dmg.sha256")
+    }
 }

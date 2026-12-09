@@ -173,4 +173,33 @@ final class SpeakerMatcherTests: AearTestCase {
         try store.deleteSpeakerEnrollments(speakerID: "spk_self")
         XCTAssertEqual(try store.speakerSamples().count, 0)
     }
+
+    func testPropagationPreservesDualTrackRemoteCallerLabel() {
+        let me = unit(1, 0, 0)
+        let alice = unit(0, 1, 0)
+        let matcher = SpeakerMatcher(samples: [
+            SpeakerSample(speakerID: "spk_self", segmentID: 1, negative: false, vector: me),
+            SpeakerSample(speakerID: "alice", segmentID: 2, negative: false, vector: alice),
+        ])
+
+        let s1 = SegmentRecord(id: 1, chunkID: 1, startMS: 0, endMS: 2_000, day: "2026-12-09", text: "喂你好", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto)
+        // Unknown remote caller on dual-track right channel: must keep "对方" even when sounding unknown or near "我".
+        let s2 = SegmentRecord(id: 2, chunkID: 1, startMS: 2_200, endMS: 4_000, day: "2026-12-09", text: "喂能听到吗", speakerID: nil, speakerLabel: "对方", speakerSource: .auto)
+        // Even if remote track sounds close to "spk_self" (leak/echo), must never overwrite "对方" with "spk_self".
+        let s3 = SegmentRecord(id: 3, chunkID: 1, startMS: 4_100, endMS: 5_500, day: "2026-12-09", text: "嗯听到了", speakerID: nil, speakerLabel: "对方", speakerSource: .auto)
+        // Remote caller matches known contact Alice: upgrades to Alice.
+        let s4 = SegmentRecord(id: 4, chunkID: 1, startMS: 5_600, endMS: 7_500, day: "2026-12-09", text: "那我们开始吧", speakerID: nil, speakerLabel: "对方", speakerSource: .auto)
+        let s5 = SegmentRecord(id: 5, chunkID: 1, startMS: 8_000, endMS: 9_500, day: "2026-12-09", text: "好的", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto)
+
+        let changes = SpeakerPropagation.plan(
+            segments: [s1, s2, s3, s4, s5],
+            voiceprints: [1: me, 2: unit(0, 0, 1), 3: me, 4: alice, 5: me],
+            matcher: matcher
+        )
+        let byID = Dictionary(uniqueKeysWithValues: changes.map { ($0.segmentID, $0) })
+        XCTAssertNil(byID[2], "unknown remote caller must preserve 对方")
+        XCTAssertNil(byID[3], "remote caller must never be overwritten as spk_self")
+        XCTAssertEqual(byID[4]?.speakerID, "alice")
+        XCTAssertEqual(byID[4]?.source, .auto)
+    }
 }

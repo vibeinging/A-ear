@@ -235,7 +235,21 @@ public enum ReleaseUpdateChecker {
         return try parseLatestRelease(from: data, currentVersion: currentVersion)
     }
 
-    public static func parseLatestRelease(from data: Data, currentVersion: String) throws -> UpdateCheckResult {
+    public static var currentArchitecture: String {
+        #if arch(x86_64)
+        return "x86_64"
+        #elseif arch(arm64)
+        return "arm64"
+        #else
+        return "universal"
+        #endif
+    }
+
+    public static func parseLatestRelease(
+        from data: Data,
+        currentVersion: String,
+        preferredArchitecture: String? = nil
+    ) throws -> UpdateCheckResult {
         guard let current = SemanticVersion(parsing: currentVersion) else {
             throw ReleaseUpdateError.invalidResponse("当前版本号格式无效：\(currentVersion)")
         }
@@ -252,12 +266,35 @@ public enum ReleaseUpdateChecker {
             throw ReleaseUpdateError.untrustedDownloadHost(URL(string: payload.html_url)?.host ?? payload.html_url)
         }
 
-        // Prefer `A-ear-*.dmg`, falling back to the first `.dmg` asset.
-        let dmgAsset = payload.assets.first {
-            let lower = $0.name.lowercased()
-            return lower.hasPrefix("a-ear-") && lower.hasSuffix(".dmg")
-        } ?? payload.assets.first {
-            $0.name.lowercased().hasSuffix(".dmg")
+        let arch = (preferredArchitecture ?? currentArchitecture).lowercased()
+        let dmgAssets = payload.assets.filter { $0.name.lowercased().hasSuffix(".dmg") }
+        let isIntelDMG: (GitHubReleasePayload.Asset) -> Bool = { asset in
+            let lower = asset.name.lowercased()
+            return lower.contains("intel") || lower.contains("x86_64") || lower.contains("x64")
+        }
+        let isArm64DMG: (GitHubReleasePayload.Asset) -> Bool = { asset in
+            let lower = asset.name.lowercased()
+            return lower.contains("arm64") || lower.contains("apple-silicon")
+        }
+        let isUniversalDMG: (GitHubReleasePayload.Asset) -> Bool = { asset in
+            !isIntelDMG(asset) && !isArm64DMG(asset)
+        }
+        let prefersAearPrefix: ([GitHubReleasePayload.Asset]) -> GitHubReleasePayload.Asset? = { list in
+            list.first { $0.name.lowercased().hasPrefix("a-ear-") } ?? list.first
+        }
+
+        let dmgAsset: GitHubReleasePayload.Asset?
+        if arch == "x86_64" || arch == "intel" {
+            dmgAsset = prefersAearPrefix(dmgAssets.filter(isIntelDMG))
+                ?? prefersAearPrefix(dmgAssets.filter(isUniversalDMG))
+                ?? prefersAearPrefix(dmgAssets)
+        } else if arch == "arm64" {
+            dmgAsset = prefersAearPrefix(dmgAssets.filter(isArm64DMG))
+                ?? prefersAearPrefix(dmgAssets.filter(isUniversalDMG))
+                ?? prefersAearPrefix(dmgAssets)
+        } else {
+            dmgAsset = prefersAearPrefix(dmgAssets.filter(isUniversalDMG))
+                ?? prefersAearPrefix(dmgAssets)
         }
 
         guard let dmgAsset else {

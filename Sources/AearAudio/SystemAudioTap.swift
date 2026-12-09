@@ -12,6 +12,8 @@ public final class SystemAudioMixer: @unchecked Sendable {
     private var readIndex = 0
     private var count = 0
     private var active = false
+    private var nonZeroFrames: Int64 = 0
+    private var peakAmplitude: Float = 0
 
     public init(capacityFrames: Int = Int(AudioSettings.sampleRate)) {
         self.ring = [Float](repeating: 0, count: max(capacityFrames, 1024))
@@ -23,6 +25,26 @@ public final class SystemAudioMixer: @unchecked Sendable {
         return active
     }
 
+    public var hasNonZeroAudio: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return nonZeroFrames > 0
+    }
+
+    public var recentPeak: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakAmplitude
+    }
+
+    public func consumeRecentPeak() -> (peak: Float, hasNonZero: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        let peak = peakAmplitude
+        peakAmplitude = 0
+        return (peak, nonZeroFrames > 0)
+    }
+
     public func setActive(_ on: Bool) {
         lock.lock()
         active = on
@@ -30,6 +52,8 @@ public final class SystemAudioMixer: @unchecked Sendable {
             readIndex = 0
             count = 0
         }
+        nonZeroFrames = 0
+        peakAmplitude = 0
         lock.unlock()
     }
 
@@ -40,8 +64,14 @@ public final class SystemAudioMixer: @unchecked Sendable {
         guard active else { return }
         let cap = ring.count
         for i in 0..<incoming {
+            let sample = samples[i]
+            let mag = abs(sample)
+            if mag > 1e-6 {
+                nonZeroFrames += 1
+                if mag > peakAmplitude { peakAmplitude = mag }
+            }
             let writeIndex = (readIndex + count) % cap
-            ring[writeIndex] = samples[i]
+            ring[writeIndex] = sample
             if count == cap {
                 readIndex = (readIndex + 1) % cap
             } else {
@@ -101,6 +131,7 @@ public final class SystemAudioMixer: @unchecked Sendable {
 /// not full Screen Recording.
 public final class SystemAudioTap: @unchecked Sendable {
     public enum Failure: Error, LocalizedError {
+        case unsupportedOS
         case tapCreationFailed(OSStatus)
         case aggregateCreationFailed(OSStatus)
         case formatUnavailable
@@ -108,6 +139,8 @@ public final class SystemAudioTap: @unchecked Sendable {
 
         public var errorDescription: String? {
             switch self {
+            case .unsupportedOS:
+                return "当前系统版本较低，采集电脑系统声音需升级至 macOS 14.2 或更高版本"
             case .tapCreationFailed(let s):
                 return "无法开启系统声音采集（CoreAudio \(s)），请在「系统设置 › 隐私与安全性 › 仅系统音频录制」允许 A-ear"
             case .aggregateCreationFailed(let s):
@@ -134,6 +167,8 @@ public final class SystemAudioTap: @unchecked Sendable {
     private var ioProcID: AudioDeviceIOProcID?
     private var converter: AVAudioConverter?
     private var sourceFormat: AVAudioFormat?
+    private var inScratch: AVAudioPCMBuffer?
+    private var outScratch: AVAudioPCMBuffer?
     private var currentScope: Scope?
 
     public init(mixer: SystemAudioMixer) {
@@ -166,6 +201,10 @@ public final class SystemAudioTap: @unchecked Sendable {
         lock.unlock()
 
         stop()
+
+        guard #available(macOS 14.2, *) else {
+            throw Failure.unsupportedOS
+        }
 
         let description: CATapDescription
         switch scope {
@@ -205,6 +244,15 @@ public final class SystemAudioTap: @unchecked Sendable {
             throw Failure.formatUnavailable
         }
 
+        let ratio = AudioSettings.sampleRate / max(tapFormat.sampleRate, 1)
+        let inCap: AVAudioFrameCount = 4096
+        let outCap = AVAudioFrameCount((Double(inCap) * ratio).rounded(.up)) + 64
+        guard let inBuf = AVAudioPCMBuffer(pcmFormat: tapFormat, frameCapacity: inCap),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: AudioSettings.pcmFormat, frameCapacity: max(outCap, 512)) else {
+            AudioHardwareDestroyProcessTap(createdTapID)
+            throw Failure.formatUnavailable
+        }
+
         let aggUID = "com.four.aear.systap.\(UUID().uuidString)"
         let tapUID = description.uuid.uuidString
         let aggDesc: [String: Any] = [
@@ -233,12 +281,16 @@ public final class SystemAudioTap: @unchecked Sendable {
         aggregateID = createdAggID
         sourceFormat = tapFormat
         converter = conv
+        inScratch = inBuf
+        outScratch = outBuf
         currentScope = scope
         lock.unlock()
 
+        let mixer = self.mixer
+        let box = RealtimeTapContext(format: tapFormat, converter: conv, inBuf: inBuf, outBuf: outBuf, mixer: mixer)
         var createdProcID: AudioDeviceIOProcID?
-        let procStatus = AudioDeviceCreateIOProcIDWithBlock(&createdProcID, createdAggID, nil) { [weak self] _, inInputData, _, _, _ in
-            self?.handleIO(inputList: inInputData)
+        let procStatus = AudioDeviceCreateIOProcIDWithBlock(&createdProcID, createdAggID, nil) { _, inInputData, _, _, _ in
+            Self.handleIO(inputList: inInputData, context: box)
         }
         guard procStatus == noErr, let procID = createdProcID else {
             stop()
@@ -257,6 +309,18 @@ public final class SystemAudioTap: @unchecked Sendable {
         }
     }
 
+    /// Probes macOS System Audio Capture permission (triggering the native TCC prompt if unset)
+    /// and checks whether non-zero system playback samples arrive within `durationSeconds`.
+    public static func probePermissionAndSignal(durationSeconds: TimeInterval = 1.5) async throws -> Bool {
+        let probeMixer = SystemAudioMixer()
+        let probeTap = SystemAudioTap(mixer: probeMixer)
+        try probeTap.start(scope: .global)
+        defer { probeTap.stop() }
+        let ns = UInt64(max(0.2, durationSeconds) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: ns)
+        return probeMixer.hasNonZeroAudio
+    }
+
     public func stop() {
         mixer.setActive(false)
         lock.lock()
@@ -268,6 +332,8 @@ public final class SystemAudioTap: @unchecked Sendable {
         ioProcID = nil
         converter = nil
         sourceFormat = nil
+        inScratch = nil
+        outScratch = nil
         currentScope = nil
         lock.unlock()
 
@@ -278,46 +344,74 @@ public final class SystemAudioTap: @unchecked Sendable {
             }
             AudioHardwareDestroyAggregateDevice(agg)
         }
-        if tap != kAudioObjectUnknown {
+        if #available(macOS 14.2, *), tap != kAudioObjectUnknown {
             AudioHardwareDestroyProcessTap(tap)
         }
     }
 
-    private func handleIO(inputList: UnsafePointer<AudioBufferList>) {
-        lock.lock()
-        guard let sourceFormat, let converter else {
-            lock.unlock()
-            return
+    private final class RealtimeTapContext: @unchecked Sendable {
+        let format: AVAudioFormat
+        let converter: AVAudioConverter
+        let inBuf: AVAudioPCMBuffer
+        let outBuf: AVAudioPCMBuffer
+        let mixer: SystemAudioMixer
+        let bytesPerFrame: Int
+
+        init(
+            format: AVAudioFormat,
+            converter: AVAudioConverter,
+            inBuf: AVAudioPCMBuffer,
+            outBuf: AVAudioPCMBuffer,
+            mixer: SystemAudioMixer
+        ) {
+            self.format = format
+            self.converter = converter
+            self.inBuf = inBuf
+            self.outBuf = outBuf
+            self.mixer = mixer
+            self.bytesPerFrame = max(1, Int(format.streamDescription.pointee.mBytesPerFrame))
         }
-        lock.unlock()
+    }
 
-        let firstBuf = inputList.pointee.mBuffers
-        let bytesPerFrame = Int(sourceFormat.streamDescription.pointee.mBytesPerFrame)
-        guard bytesPerFrame > 0, firstBuf.mDataByteSize > 0, let srcData = firstBuf.mData else { return }
-        let frameCount = AVAudioFrameCount(Int(firstBuf.mDataByteSize) / bytesPerFrame)
-        guard frameCount > 0,
-              let inPCM = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: frameCount) else { return }
+    private static func handleIO(inputList: UnsafePointer<AudioBufferList>, context: RealtimeTapContext) {
+        let numBuffers = Int(inputList.pointee.mNumberBuffers)
+        guard numBuffers > 0 else { return }
 
-        let dstList = inPCM.mutableAudioBufferList
-        if let dstData = dstList.pointee.mBuffers.mData {
-            memcpy(dstData, srcData, Int(firstBuf.mDataByteSize))
-            dstList.pointee.mBuffers.mDataByteSize = firstBuf.mDataByteSize
+        let srcBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputList))
+        let dstBuffers = UnsafeMutableAudioBufferListPointer(context.inBuf.mutableAudioBufferList)
+        let copyCount = min(srcBuffers.count, dstBuffers.count)
+        guard copyCount > 0 else { return }
+
+        let firstSize = Int(srcBuffers[0].mDataByteSize)
+        guard firstSize > 0 else { return }
+        let rawFrames = firstSize / context.bytesPerFrame
+        guard rawFrames > 0 else { return }
+        let clampedFrames = min(rawFrames, Int(context.inBuf.frameCapacity))
+        guard clampedFrames > 0 else { return }
+        let clampedBytes = clampedFrames * context.bytesPerFrame
+
+        for idx in 0..<copyCount {
+            let src = srcBuffers[idx]
+            guard let srcData = src.mData, let dstData = dstBuffers[idx].mData else { continue }
+            let toCopy = min(Int(src.mDataByteSize), clampedBytes)
+            guard toCopy > 0 else { continue }
+            memcpy(dstData, srcData, toCopy)
+            dstBuffers[idx].mDataByteSize = UInt32(toCopy)
         }
-        inPCM.frameLength = frameCount
-
-        let ratio = AudioSettings.sampleRate / sourceFormat.sampleRate
-        let outCap = AVAudioFrameCount((Double(frameCount) * ratio).rounded(.up)) + 32
-        guard let outPCM = AVAudioPCMBuffer(pcmFormat: AudioSettings.pcmFormat, frameCapacity: max(outCap, 1)) else { return }
+        context.inBuf.frameLength = AVAudioFrameCount(clampedFrames)
+        context.outBuf.frameLength = 0
 
         var consumed = false
         var error: NSError?
-        let status = converter.convert(to: outPCM, error: &error) { _, outStatus in
+        let status = context.converter.convert(to: context.outBuf, error: &error) { _, outStatus in
             if consumed { outStatus.pointee = .noDataNow; return nil }
             consumed = true
             outStatus.pointee = .haveData
-            return inPCM
+            return context.inBuf
         }
-        guard status != .error, outPCM.frameLength > 0, let channel = outPCM.floatChannelData?[0] else { return }
-        mixer.push(channel, count: Int(outPCM.frameLength))
+        guard status != .error, context.outBuf.frameLength > 0, let channel = context.outBuf.floatChannelData?[0] else {
+            return
+        }
+        context.mixer.push(channel, count: Int(context.outBuf.frameLength))
     }
 }

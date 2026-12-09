@@ -103,10 +103,14 @@ final class SQLiteStatement {
     }
 }
 
-/// One connection to a database file. Calls are serialised, so the connection can be shared.
+/// One connection pair (write + WAL read) to a database file.
+/// Writes and in-transaction reads serialize on `writeLock`, while out-of-transaction reads run concurrently on `readHandle`.
 final class SQLiteDatabase {
     private let handle: OpaquePointer
-    private let lock = NSRecursiveLock()
+    private let readHandle: OpaquePointer?
+    private let writeLock = NSRecursiveLock()
+    private let readLock = NSRecursiveLock()
+    private lazy var txThreadKey = "aear.sqlite.inTx.\(ObjectIdentifier(self))"
 
     init(url: URL) throws {
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
@@ -119,12 +123,36 @@ final class SQLiteDatabase {
         }
         self.handle = handle
         sqlite3_busy_timeout(handle, 5_000)
-        // WAL keeps reads working while a chunk is being inserted.
-        try execute("PRAGMA journal_mode=WAL")
-        try execute("PRAGMA synchronous=NORMAL")
+        // WAL keeps concurrent reads working without blocking on background writes.
+        do {
+            let wal = try SQLiteStatement(db: handle, sql: "PRAGMA journal_mode=WAL", values: [])
+            _ = try wal.step()
+            let sync = try SQLiteStatement(db: handle, sql: "PRAGMA synchronous=NORMAL", values: [])
+            _ = try sync.step()
+        } catch {
+            sqlite3_close(handle)
+            throw error
+        }
+
+        if url.isFileURL, url.path != ":memory:" {
+            var roHandle: OpaquePointer?
+            let roCode = sqlite3_open_v2(url.path, &roHandle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+            if roCode == SQLITE_OK, let roHandle {
+                sqlite3_busy_timeout(roHandle, 5_000)
+                self.readHandle = roHandle
+            } else {
+                if let roHandle { sqlite3_close(roHandle) }
+                self.readHandle = nil
+            }
+        } else {
+            self.readHandle = nil
+        }
     }
 
     deinit {
+        if let readHandle {
+            sqlite3_close(readHandle)
+        }
         sqlite3_close(handle)
     }
 
@@ -134,8 +162,8 @@ final class SQLiteDatabase {
     private(set) var changes = 0
 
     func execute(_ sql: String, _ values: [SQLValue] = []) throws {
-        lock.lock()
-        defer { lock.unlock() }
+        writeLock.lock()
+        defer { writeLock.unlock() }
         let statement = try SQLiteStatement(db: handle, sql: sql, values: values)
         _ = try statement.step()
         lastInsertRowID = sqlite3_last_insert_rowid(handle)
@@ -143,8 +171,20 @@ final class SQLiteDatabase {
     }
 
     func query<T>(_ sql: String, _ values: [SQLValue] = [], _ row: (SQLiteStatement) throws -> T) throws -> [T] {
-        lock.lock()
-        defer { lock.unlock() }
+        let inTransaction = (Thread.current.threadDictionary[txThreadKey] as? Bool) == true
+        if !inTransaction, let ro = readHandle {
+            readLock.lock()
+            defer { readLock.unlock() }
+            let statement = try SQLiteStatement(db: ro, sql: sql, values: values)
+            var rows: [T] = []
+            while try statement.step() {
+                rows.append(try row(statement))
+            }
+            return rows
+        }
+
+        writeLock.lock()
+        defer { writeLock.unlock() }
         let statement = try SQLiteStatement(db: handle, sql: sql, values: values)
         var rows: [T] = []
         while try statement.step() {
@@ -155,8 +195,19 @@ final class SQLiteDatabase {
 
     /// Runs `body` as one transaction; nothing is kept when it throws.
     func transaction(_ body: () throws -> Void) throws {
-        lock.lock()
-        defer { lock.unlock() }
+        writeLock.lock()
+        let wasInTx = (Thread.current.threadDictionary[txThreadKey] as? Bool) == true
+        Thread.current.threadDictionary[txThreadKey] = true
+        defer {
+            if !wasInTx {
+                Thread.current.threadDictionary.removeObject(forKey: txThreadKey)
+            }
+            writeLock.unlock()
+        }
+        if wasInTx {
+            try body()
+            return
+        }
         // Taking the write lock up front means a later write cannot fail with "database is busy".
         let begin = try SQLiteStatement(db: handle, sql: "BEGIN IMMEDIATE", values: [])
         _ = try begin.step()

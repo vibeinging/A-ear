@@ -31,6 +31,33 @@ public struct HotkeyBinding: Equatable, Codable, Sendable {
     }
 }
 
+/// Whether A-ear records continuously all day or arms quietly and records only during calls/meetings.
+public enum RecordingMode: String, Codable, Equatable, Sendable, CaseIterable {
+    case continuous
+    case meetingsOnly
+
+    public var displayName: String {
+        switch self {
+        case .continuous: return "全天持续录音"
+        case .meetingsOnly: return "仅通话 / 开会时自动录"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .continuous: return "全天录音"
+        case .meetingsOnly: return "仅通话自动录"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .continuous: return "全天后台收音，通话时自动切换双轨分声道"
+        case .meetingsOnly: return "平时静默待命不录环境音；监测到微信/腾讯/飞书/浏览器通话自动双轨开录，挂断自动停止并总结"
+        }
+    }
+}
+
 /// Whether and when computer playback audio is mixed into recordings alongside the microphone.
 public enum SystemAudioMode: String, Codable, Equatable, Sendable, CaseIterable {
     /// Record microphone only.
@@ -145,6 +172,8 @@ public struct AppSettings: Equatable, Sendable {
     public var customSkillMarkdown: String?
     /// Speaker diarization & voiceprint recognition configuration.
     public var diarization = DiarizationSettings()
+    /// Whether to record continuously all day or only when an online call/meeting is active.
+    public var recordingMode: RecordingMode = .continuous
     /// Whether to also capture computer system audio (defaults to auto-enabled during calls/meetings).
     public var systemAudioMode: SystemAudioMode = .autoInMeeting
     /// Whether this Mac listens on the local network (TLS-PSK encrypted) for paired iPhone/Watch audio chunks.
@@ -164,7 +193,7 @@ public struct AppSettings: Equatable, Sendable {
 extension AppSettings: Codable {
     private enum CodingKeys: String, CodingKey {
         case startRecordingAtLaunch, storageLocation, retention, stagingLimitBytes, diskGuard, chunkSeconds
-        case startAtLogin, hotkey, deleteSilentAudio, recordingSchedule, inputDeviceUID, inputDeviceName, customSkillMarkdown, diarization, systemAudioMode, lanSyncEnabled, iCloudInboxEnabled, hasCompletedOnboarding, llm
+        case startAtLogin, hotkey, deleteSilentAudio, recordingSchedule, inputDeviceUID, inputDeviceName, customSkillMarkdown, diarization, recordingMode, systemAudioMode, lanSyncEnabled, iCloudInboxEnabled, hasCompletedOnboarding, llm
     }
 
     /// Every key may be missing or unreadable: settings written by an earlier build stay
@@ -188,6 +217,7 @@ extension AppSettings: Codable {
         inputDeviceName = try? values.decode(String.self, forKey: .inputDeviceName)
         customSkillMarkdown = try? values.decode(String.self, forKey: .customSkillMarkdown)
         diarization = read(.diarization, DiarizationSettings())
+        recordingMode = read(.recordingMode, .continuous)
         systemAudioMode = read(.systemAudioMode, .autoInMeeting)
         lanSyncEnabled = read(.lanSyncEnabled, true)
         iCloudInboxEnabled = read(.iCloudInboxEnabled, true)

@@ -8,11 +8,16 @@ public enum ChunkWriterError: Error {
 
 /// Writes converted PCM into the live file of one chunk while it is being recorded.
 /// Supports 1-channel mono (mic only) and 2-channel stereo (Left = local mic, Right = system audio).
+/// Buffers ~3 seconds of audio in memory before flushing to disk so 85 ms capture callbacks do not
+/// rewrite the CAF header page 12 times per second.
 public final class ChunkWriter {
     public let url: URL
     public let channels: AVAudioChannelCount
     private let expectedFormat: AVAudioFormat
     private var file: AVAudioFile?
+    private let stagingBuffer: AVAudioPCMBuffer?
+    private var stagedFrames: AVAudioFrameCount = 0
+    private let flushThresholdFrames: AVAudioFrameCount = 48_000
     public private(set) var framesWritten: Int64 = 0
 
     public init(url: URL, channels: AVAudioChannelCount = 1) throws {
@@ -27,18 +32,73 @@ public final class ChunkWriter {
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
+        stagingBuffer = AVAudioPCMBuffer(pcmFormat: self.expectedFormat, frameCapacity: 64_000)
     }
 
     /// Appends PCM in the shared format (1-ch or 2-ch matching `channels`).
     public func write(_ buffer: AVAudioPCMBuffer) throws {
         guard let file else { throw ChunkWriterError.closed }
         guard buffer.format == expectedFormat else { throw ChunkWriterError.unexpectedFormat }
-        try file.write(from: buffer)
-        framesWritten += Int64(buffer.frameLength)
+        let incoming = buffer.frameLength
+        guard incoming > 0 else { return }
+
+        guard let staging = stagingBuffer else {
+            try file.write(from: buffer)
+            framesWritten += Int64(incoming)
+            return
+        }
+
+        if incoming > staging.frameCapacity {
+            try flush()
+            try file.write(from: buffer)
+            framesWritten += Int64(incoming)
+            return
+        }
+
+        if stagedFrames + incoming > staging.frameCapacity {
+            try flush()
+        }
+
+        guard let srcChannels = buffer.floatChannelData, let dstChannels = staging.floatChannelData else {
+            try flush()
+            try file.write(from: buffer)
+            framesWritten += Int64(incoming)
+            return
+        }
+
+        let offset = Int(stagedFrames)
+        let count = Int(incoming)
+        for ch in 0..<Int(channels) {
+            dstChannels[ch].advanced(by: offset).update(from: srcChannels[ch], count: count)
+        }
+        stagedFrames += incoming
+        framesWritten += Int64(incoming)
+
+        if stagedFrames >= flushThresholdFrames {
+            try flush()
+        }
     }
 
-    /// Closes the file and returns its size in bytes.
+    /// Flushes any buffered PCM frames to the underlying `AVAudioFile`.
+    public func flush() throws {
+        guard stagedFrames > 0 else { return }
+        guard let file, let staging = stagingBuffer else {
+            stagedFrames = 0
+            return
+        }
+        staging.frameLength = stagedFrames
+        do {
+            try file.write(from: staging)
+            stagedFrames = 0
+        } catch {
+            stagedFrames = 0
+            throw error
+        }
+    }
+
+    /// Flushes buffered frames, closes the file and returns its size in bytes.
     public func close() -> Int64 {
+        try? flush()
         file = nil
         return Self.size(of: url)
     }

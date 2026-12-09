@@ -2,10 +2,15 @@ import AearCore
 import AppKit
 import SwiftUI
 
-/// Global cross-day full-text search over all transcribed sentences.
+/// Global cross-day full-text search sheet (⌘K), observing `SearchUIState` with debounced
+/// off-MainActor SQLite queries.
 struct SearchView: View {
-    @ObservedObject var transcript: TranscriptController
+    let transcript: TranscriptController
+    @ObservedObject var search: SearchUIState
     var onJumpToTimeline: () -> Void
+    var onClose: () -> Void = {}
+
+    @FocusState private var queryFocused: Bool
 
     private let dayRanges: [(label: String, days: Int)] = [
         ("近 7 天", 7),
@@ -16,115 +21,129 @@ struct SearchView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("全部搜索")
-                    .font(AearFont.pageTitle)
-
-                HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 15))
+                HStack {
+                    Text("全局搜索")
+                        .font(AearFont.cardTitle)
+                    Spacer()
+                    Button {
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        TextField("搜索说过的话，例如会议结论、项目名、待办…", text: $transcript.searchQuery)
-                            .textFieldStyle(.plain)
-                            .font(AearFont.body)
-                            .onSubmit { transcript.runSearch() }
-                        if !transcript.searchQuery.isEmpty {
-                            Button {
-                                transcript.searchQuery = ""
-                                transcript.runSearch()
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                            .frame(width: 24, height: 24)
+                            .background(Color.primary.opacity(0.06), in: Circle())
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(AearTheme.glassBorder, lineWidth: 1))
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.escape, modifiers: [])
                 }
 
                 HStack(spacing: 8) {
-                    ForEach(dayRanges, id: \.days) { item in
-                        filterChip(item.label, selected: transcript.searchDaysLimit == item.days) {
-                            transcript.searchDaysLimit = item.days
-                            transcript.runSearch()
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                    TextField("搜索说过的话、会议结论、待办或关键词…", text: $search.query)
+                        .textFieldStyle(.plain)
+                        .font(AearFont.body)
+                        .focused($queryFocused)
+                        .onSubmit { transcript.runSearch() }
+                    if search.isSearching {
+                        ProgressView().controlSize(.small)
+                    } else if !search.query.isEmpty {
+                        Button {
+                            search.query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
                         }
+                        .buttonStyle(.plain)
                     }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(AearTheme.glassBorder, lineWidth: 1))
 
-                    if !transcript.speakers.isEmpty {
-                        Divider().frame(height: 14)
-                        filterChip("所有说话人", selected: transcript.searchSpeakerID == nil) {
-                            transcript.searchSpeakerID = nil
-                            transcript.runSearch()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(dayRanges, id: \.days) { item in
+                            filterChip(item.label, selected: search.daysLimit == item.days) {
+                                search.daysLimit = item.days
+                            }
                         }
-                        ForEach(transcript.speakers) { speaker in
-                            filterChip(speaker.name, selected: transcript.searchSpeakerID == speaker.id) {
-                                transcript.searchSpeakerID = speaker.id
-                                transcript.runSearch()
+
+                        if !transcript.speakers.isEmpty {
+                            Divider().frame(height: 14)
+                            filterChip("所有说话人", selected: search.speakerID == nil) {
+                                search.speakerID = nil
+                            }
+                            ForEach(transcript.speakers) { speaker in
+                                filterChip(speaker.name, selected: search.speakerID == speaker.id) {
+                                    search.speakerID = speaker.id
+                                }
                             }
                         }
                     }
-                    Spacer()
                 }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 20)
             .padding(.top, 18)
-            .onChange(of: transcript.searchQuery) { _, _ in
-                transcript.runSearch()
-            }
+
+            Divider().opacity(0.35)
 
             ScrollView {
-                LazyVStack(spacing: 10) {
-                    if !transcript.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                LazyVStack(spacing: 8) {
+                    if !search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         HStack {
-                            Text("找到 \(transcript.searchResults.count) 条匹配记录")
+                            Text("找到 \(search.results.count) 条匹配记录")
                                 .font(AearFont.meta)
                                 .foregroundStyle(.secondary)
                             Spacer()
                         }
                         .padding(.horizontal, 4)
 
-                        ForEach(transcript.searchResults) { segment in
+                        ForEach(search.results) { segment in
                             resultCard(segment)
                         }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 24)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
             }
             .overlay {
-                if transcript.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "text.magnifyingglass")
-                            .font(.system(size: 32, weight: .light))
+                            .font(.system(size: 30, weight: .light))
                             .foregroundStyle(AearTheme.cerulean.opacity(0.6))
-                        Text("输入关键词检索历史转写，点击结果可直接回听原音")
-                            .font(AearFont.body)
+                        Text("输入关键词跨天检索转写，点击结果直达对话并回听")
+                            .font(AearFont.callout)
                             .foregroundStyle(.secondary)
                     }
-                } else if transcript.searchResults.isEmpty {
+                } else if !search.isSearching && search.results.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "doc.text.magnifyingglass")
-                            .font(.system(size: 32, weight: .light))
+                            .font(.system(size: 30, weight: .light))
                             .foregroundStyle(.secondary.opacity(0.6))
-                        Text("没有找到包含「\(transcript.searchQuery)」的记录")
-                            .font(AearFont.body)
+                        Text("没有找到包含「\(search.query)」的记录")
+                            .font(AearFont.callout)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
         }
+        .onAppear {
+            queryFocused = true
+        }
     }
 
     private func resultCard(_ segment: SegmentRecord) -> some View {
         Button {
-            transcript.jumpToAndPlay(segment)
+            transcript.jumpToConversation(day: segment.day, conversationStartMS: nil, playSegment: segment)
             onJumpToTimeline()
         } label: {
-            GlassCard(cornerRadius: 14, padding: 15) {
-                VStack(alignment: .leading, spacing: 8) {
+            GlassCard(cornerRadius: 12, padding: 13) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Text("\(segment.day)  \(DayTime.clockString(forMS: segment.startMS))")
                             .font(AearFont.mono)
@@ -133,11 +152,11 @@ struct SearchView: View {
                             SpeakerPill(speakerID: segment.speakerID, label: speaker)
                         }
                         Spacer()
-                        Label("跳转并回听", systemImage: "play.circle")
+                        Label("回听原音", systemImage: "play.circle")
                             .font(AearFont.meta)
                             .foregroundStyle(.secondary)
                     }
-                    highlightedText(segment.displayText, query: transcript.searchQuery)
+                    highlightedText(segment.displayText, query: search.query)
                         .font(AearFont.body)
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
@@ -159,10 +178,10 @@ struct SearchView: View {
             Text(title)
                 .font(selected ? AearFont.metaMedium : AearFont.meta)
                 .foregroundStyle(selected ? AearTheme.cerulean : .secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(selected ? AnyShapeStyle(AearTheme.ceruleanSoft) : AnyShapeStyle(.regularMaterial), in: Capsule())
-                .overlay(Capsule().strokeBorder(selected ? AearTheme.cerulean.opacity(0.3) : AearTheme.glassBorder, lineWidth: 1))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(selected ? AearTheme.ceruleanSoft : Color.primary.opacity(0.055), in: Capsule())
+                .overlay(Capsule().strokeBorder(selected ? AearTheme.cerulean.opacity(0.3) : Color.clear, lineWidth: 1))
         }
         .buttonStyle(.plain)
     }

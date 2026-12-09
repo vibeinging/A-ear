@@ -119,7 +119,7 @@ final class FloatingTodoPanelController {
         )
         win.isOpaque = false
         win.backgroundColor = .clear
-        win.hasShadow = false
+        win.hasShadow = true
         win.level = .floating
         win.hidesOnDeactivate = false
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -128,6 +128,7 @@ final class FloatingTodoPanelController {
         let host = NSHostingView(
             rootView: FloatingTodoPanelContent(
                 transcript: transcript,
+                todoState: transcript.todoState,
                 state: overlayState,
                 collapsedSize: collapsedSize,
                 expandedSize: expandedSize,
@@ -167,7 +168,8 @@ final class FloatingTodoPanelController {
 }
 
 private struct FloatingTodoPanelContent: View {
-    @ObservedObject var transcript: TranscriptController
+    let transcript: TranscriptController
+    @ObservedObject var todoState: TodoUIState
     @ObservedObject var state: FloatingTodoOverlayState
     let collapsedSize: NSSize
     let expandedSize: NSSize
@@ -181,21 +183,20 @@ private struct FloatingTodoPanelContent: View {
     @State private var activeTab: Tab = .open
     @State private var selectedTodoID: String?
     @State private var isHovering = false
-    @State private var hoveredItemID: String?
     @State private var newTask = ""
     @FocusState private var inputFocused: Bool
 
     private var selectedTodo: TodoEntry? {
         guard let id = selectedTodoID else { return nil }
-        return transcript.todos.first { $0.id == id }
+        return todoState.todos.first { $0.id == id }
     }
 
     private var openTodos: [TodoEntry] {
-        transcript.todos.filter { !$0.isDone }
+        todoState.openTodos
     }
 
     private var doneTodos: [TodoEntry] {
-        transcript.todos.filter { $0.isDone }
+        todoState.doneTodos
     }
 
     private var visibleTodos: [TodoEntry] {
@@ -239,14 +240,8 @@ private struct FloatingTodoPanelContent: View {
         }
         .padding(.horizontal, 12)
         .frame(width: collapsedSize.width, height: collapsedSize.height)
-        .background(
-            ZStack {
-                Capsule().fill(.regularMaterial)
-                Capsule().fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-            }
-        )
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.97), in: Capsule())
         .overlay(Capsule().strokeBorder(AearTheme.cerulean.opacity(0.35), lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.16), radius: 8, y: 2)
     }
 
     private var expandedCard: some View {
@@ -260,16 +255,13 @@ private struct FloatingTodoPanelContent: View {
         .padding(14)
         .frame(width: expandedSize.width, height: expandedSize.height)
         .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.regularMaterial)
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(nsColor: .windowBackgroundColor).opacity(0.94))
-            }
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.98))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(0.22), radius: 18, y: 8)
     }
 
     private var listCard: some View {
@@ -337,7 +329,17 @@ private struct FloatingTodoPanelContent: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(visibleTodos.enumerated()), id: \.element.id) { index, item in
-                            compactTodoRow(item)
+                            FloatingTodoRowView(
+                                item: item,
+                                transcript: transcript,
+                                subtitle: compactSubtitle(for: item),
+                                onSelectSummary: {
+                                    guard item.isAI, transcript.summary(for: item) != nil else { return }
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        selectedTodoID = item.id
+                                    }
+                                }
+                            )
                             if index < visibleTodos.count - 1 {
                                 Divider().opacity(0.22).padding(.leading, 30)
                             }
@@ -379,30 +381,30 @@ private struct FloatingTodoPanelContent: View {
     private var windowControls: some View {
         HStack(spacing: 6) {
             Button {
-                transcript.setFloatingTodoPinned(!transcript.isFloatingTodoPinned)
+                transcript.setFloatingTodoPinned(!todoState.isFloatingPinned)
             } label: {
                 HStack(spacing: 3) {
-                    Image(systemName: transcript.isFloatingTodoPinned ? "pin.fill" : "pin")
+                    Image(systemName: todoState.isFloatingPinned ? "pin.fill" : "pin")
                         .font(.system(size: 10, weight: .semibold))
-                    Text(transcript.isFloatingTodoPinned ? "已固定" : "固定")
+                    Text(todoState.isFloatingPinned ? "已固定" : "固定")
                         .font(AearFont.metaMedium)
                 }
-                .foregroundStyle(transcript.isFloatingTodoPinned ? Color.white : Color.primary.opacity(0.82))
+                .foregroundStyle(todoState.isFloatingPinned ? Color.white : Color.primary.opacity(0.82))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(
-                    transcript.isFloatingTodoPinned ? AearTheme.cerulean : Color.primary.opacity(0.08),
+                    todoState.isFloatingPinned ? AearTheme.cerulean : Color.primary.opacity(0.08),
                     in: Capsule()
                 )
                 .overlay(
                     Capsule().strokeBorder(
-                        transcript.isFloatingTodoPinned ? Color.clear : Color.primary.opacity(0.12),
+                        todoState.isFloatingPinned ? Color.clear : Color.primary.opacity(0.12),
                         lineWidth: 0.8
                     )
                 )
             }
             .buttonStyle(.plain)
-            .help(transcript.isFloatingTodoPinned ? "点击切回顶部 Hover 自动收起模式" : "点击固定显示在桌面（支持拖动位置）")
+            .help(todoState.isFloatingPinned ? "点击切回顶部 Hover 自动收起模式" : "点击固定显示在桌面（支持拖动位置）")
 
             Button {
                 transcript.setFloatingTodoVisible(false)
@@ -552,105 +554,6 @@ private struct FloatingTodoPanelContent: View {
         String(DayTime.clockString(forMS: ms).prefix(5))
     }
 
-    private func compactTodoRow(_ item: TodoEntry) -> some View {
-        let rowHovered = hoveredItemID == item.id
-        return HStack(alignment: .top, spacing: 9) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    transcript.toggleTodo(item)
-                }
-            } label: {
-                Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(item.isDone ? AearTheme.cerulean : Color.primary.opacity(0.35))
-                    .padding(.top, 1)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                guard item.isAI, transcript.summary(for: item) != nil else { return }
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    selectedTodoID = item.id
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.task)
-                        .font(.system(size: 13, weight: item.isDone ? .regular : .medium))
-                        .foregroundStyle(item.isDone ? Color.primary.opacity(0.42) : Color.primary)
-                        .strikethrough(item.isDone, color: Color.primary.opacity(0.55))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.leading)
-
-                    if let subtitle = compactSubtitle(for: item) {
-                        HStack(spacing: 3) {
-                            Text(subtitle)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.primary.opacity(item.isDone ? 0.32 : 0.52))
-                                .lineLimit(1)
-                            if item.isAI && rowHovered {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 8.5, weight: .semibold))
-                                    .foregroundStyle(AearTheme.cerulean.opacity(0.8))
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(item.isAI ? "点击查看所属对话的完整总结与要点" : "")
-
-            Spacer(minLength: 4)
-
-            if rowHovered {
-                HStack(spacing: 4) {
-                    if item.isAI {
-                        Button {
-                            transcript.playTodoAudio(item)
-                        } label: {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(AearTheme.cerulean)
-                                .frame(width: 22, height: 22)
-                                .background(AearTheme.ceruleanSoft, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("回听原话（\(DayTime.clockString(forMS: item.timeMS))）")
-                    }
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            transcript.deleteTodo(item)
-                        }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(Color.primary.opacity(0.65))
-                            .frame(width: 22, height: 22)
-                            .background(Color.primary.opacity(0.08), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("移除这条不需要的待办")
-                }
-                .transition(.opacity)
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 8)
-        .background(
-            rowHovered ? Color.primary.opacity(0.05) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
-            }
-        }
-    }
-
     private func footerTabButton(title: String, count: Int, tab: Tab) -> some View {
         let selected = activeTab == tab
         return Button {
@@ -698,5 +601,104 @@ private struct FloatingTodoPanelContent: View {
         guard !trimmed.isEmpty else { return }
         transcript.addManualTodo(trimmed)
         newTask = ""
+    }
+}
+
+private struct FloatingTodoRowView: View {
+    let item: TodoEntry
+    let transcript: TranscriptController
+    let subtitle: String?
+    let onSelectSummary: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    transcript.toggleTodo(item)
+                }
+            } label: {
+                Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(item.isDone ? AearTheme.cerulean : Color.primary.opacity(0.35))
+                    .padding(.top, 1)
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onSelectSummary) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.task)
+                        .font(.system(size: 13, weight: item.isDone ? .regular : .medium))
+                        .foregroundStyle(item.isDone ? Color.primary.opacity(0.42) : Color.primary)
+                        .strikethrough(item.isDone, color: Color.primary.opacity(0.55))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+
+                    if let subtitle {
+                        HStack(spacing: 3) {
+                            Text(subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.primary.opacity(item.isDone ? 0.32 : 0.52))
+                                .lineLimit(1)
+                            if item.isAI && isHovered {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(AearTheme.cerulean.opacity(0.8))
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(item.isAI ? "点击查看所属对话的完整总结与要点" : "")
+
+            Spacer(minLength: 4)
+
+            if isHovered {
+                HStack(spacing: 4) {
+                    if item.isAI {
+                        Button {
+                            transcript.playTodoAudio(item)
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(AearTheme.cerulean)
+                                .frame(width: 22, height: 22)
+                                .background(AearTheme.ceruleanSoft, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("回听原话（\(DayTime.clockString(forMS: item.timeMS))）")
+                    }
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            transcript.deleteTodo(item)
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Color.primary.opacity(0.65))
+                            .frame(width: 22, height: 22)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("移除这条不需要的待办")
+                }
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 8)
+        .background(
+            isHovered ? Color.primary.opacity(0.05) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if isHovered != hovering { isHovered = hovering }
+        }
     }
 }

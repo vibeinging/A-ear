@@ -160,14 +160,25 @@ public enum SpeakerPropagation {
     ) -> [SpeakerChange] {
         let ordered = segments.sorted { ($0.startMS, $0.id) < ($1.startMS, $1.id) }
         var target: [Int64: (String?, LabelSource?, Double?)] = [:]
+        // Dual-track remote channel segments carry speakerLabel == "对方" without a speakerID;
+        // preserve that attribution unless a non-self known contact positively matches.
+        func isRemoteTrack(_ segment: SegmentRecord) -> Bool {
+            segment.speakerLabel == "对方" && segment.speakerID == nil
+        }
 
         // First pass: what each voice says.
         for segment in ordered where !segment.isManuallyLabelled {
             guard let vector = voiceprints[segment.id] else { continue }
             switch matcher.decide(vector, segmentID: segment.id) {
-            case .auto(let id, let score): target[segment.id] = (id, .auto, score)
-            case .suggested(let id, let score): target[segment.id] = (id, .suggested, score)
-            case .unknown: target[segment.id] = (nil, nil, nil)
+            case .auto(let id, let score):
+                if isRemoteTrack(segment) && id == "spk_self" { continue }
+                target[segment.id] = (id, .auto, score)
+            case .suggested(let id, let score):
+                if isRemoteTrack(segment) { continue }
+                target[segment.id] = (id, .suggested, score)
+            case .unknown:
+                if isRemoteTrack(segment) { continue }
+                target[segment.id] = (nil, nil, nil)
             }
         }
 
@@ -177,7 +188,8 @@ public enum SpeakerPropagation {
             guard let (id, source, _) = target[segment.id], source == .auto else { return nil }
             return id
         }
-        for (index, segment) in ordered.enumerated() where !segment.isManuallyLabelled && voiceprints[segment.id] == nil {
+        for (index, segment) in ordered.enumerated()
+            where !segment.isManuallyLabelled && !isRemoteTrack(segment) && voiceprints[segment.id] == nil {
             guard index > 0, index + 1 < ordered.count else { target[segment.id] = (nil, nil, nil); continue }
             let before = ordered[index - 1], after = ordered[index + 1]
             if segment.startMS - before.endMS <= neighbourGapMS, after.startMS - segment.endMS <= neighbourGapMS,
@@ -190,6 +202,7 @@ public enum SpeakerPropagation {
 
         var changes: [SpeakerChange] = []
         for segment in ordered where !segment.isManuallyLabelled {
+            if isRemoteTrack(segment) && target[segment.id] == nil { continue }
             let (id, source, score) = target[segment.id] ?? (nil, nil, nil)
             let unchanged = segment.speakerID == id && segment.speakerSource == source
                 && abs((segment.speakerScore ?? -1) - (score ?? -1)) < 0.005

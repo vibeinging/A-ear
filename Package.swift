@@ -1,13 +1,12 @@
 // swift-tools-version:6.2
 import PackageDescription
 
-// 语言模式保持 Swift 5；平台从 macOS 26 起。
-// macOS 26 的平台声明需要 tools-version 6.2 及以上。
+// 语言模式保持 Swift 5；macOS 平台从 14.0 起以兼容 Intel 与 Apple Silicon。
 let swift5: [SwiftSetting] = [.swiftLanguageMode(.v5)]
 
 let package = Package(
     name: "A-ear",
-    platforms: [.macOS(.v26), .iOS(.v26), .watchOS(.v26)],
+    platforms: [.macOS(.v14), .iOS(.v26), .watchOS(.v26)],
     products: [
         .library(name: "AearCore", targets: ["AearCore"]),
         .library(name: "AearAudio", targets: ["AearAudio"]),

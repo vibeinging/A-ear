@@ -40,6 +40,28 @@ public struct Conversation: Equatable, Sendable, Identifiable {
             partial + seg.displayText.trimmingCharacters(in: .whitespacesAndNewlines).count
         }
     }
+
+    /// Whether this conversation includes dual-track remote call audio ("对方").
+    public var isDualTrackCall: Bool {
+        segments.contains { $0.speakerLabel == "对方" }
+    }
+
+    /// Whether this conversation is a short/ambient snippet that should be collapsed in the timeline
+    /// sidebar instead of competing with substantive calls and meetings.
+    public func isNoiseSnippet(
+        hasSummary: Bool,
+        hasMeeting: Bool,
+        hasNotes: Bool,
+        isAmbientBystander: Bool
+    ) -> Bool {
+        if hasSummary || hasMeeting || hasNotes || isDualTrackCall {
+            return false
+        }
+        if isAmbientBystander {
+            return true
+        }
+        return segments.count <= 3 && characterCount < 25
+    }
 }
 
 public enum ConversationGrouper {
@@ -48,7 +70,7 @@ public enum ConversationGrouper {
     /// Shorter gap threshold when switching between Mac and Watch/iPhone recording sources.
     public static let deviceSwitchGapMS: Int64 = 2 * 60_000
     /// Minimum silence after a calendar meeting or call ends before auto-summarizing.
-    public static let postMeetingGraceMS: Int64 = 60_000
+    public static let postMeetingGraceMS: Int64 = 30_000
     /// Minimum sentences or characters for an unscheduled offline conversation to auto-summarize.
     public static let minOfflineAutoSummarySentences = 10
     public static let minOfflineAutoSummaryCharacters = 150

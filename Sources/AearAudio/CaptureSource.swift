@@ -48,7 +48,7 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
     private var captureFormat: AVAudioFormat
     private var handler: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)?
     private var aliveListenerBlock: AudioObjectPropertyListenerBlock?
-    private var renderScratch: [Float] = []
+    private var renderBuffer: AVAudioPCMBuffer?
 
     /// Called when the bound input device disconnects or stops being alive.
     public var onConfigurationChange: (@Sendable () -> Void)?
@@ -242,6 +242,9 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
         }
+        lock.lock()
+        renderBuffer = nil
+        lock.unlock()
     }
 
     deinit {
@@ -266,30 +269,29 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
         lock.unlock()
 
         let count = Int(numberFrames)
-        if renderScratch.count < count {
-            renderScratch = [Float](repeating: 0, count: count)
-        }
-
-        let renderStatus: OSStatus = renderScratch.withUnsafeMutableBytes { raw in
-            var abl = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: UInt32(count * MemoryLayout<Float>.size),
-                    mData: raw.baseAddress
-                )
-            )
-            return AudioUnitRender(unit, flags, timeStamp, busNumber, numberFrames, &abl)
-        }
-        guard renderStatus == noErr else { return renderStatus }
-
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: numberFrames),
-              let dst = pcm.floatChannelData?[0] else { return noErr }
-        renderScratch.withUnsafeBufferPointer { src in
-            if let base = src.baseAddress {
-                dst.update(from: base, count: count)
+        let pcm: AVAudioPCMBuffer
+        if let existing = renderBuffer, existing.format == fmt, existing.frameCapacity >= numberFrames {
+            pcm = existing
+        } else {
+            guard let allocated = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: max(numberFrames, 2048)) else {
+                return noErr
             }
+            renderBuffer = allocated
+            pcm = allocated
         }
+        guard let dst = pcm.floatChannelData?[0] else { return noErr }
+        pcm.frameLength = numberFrames
+
+        var abl = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(
+                mNumberChannels: 1,
+                mDataByteSize: UInt32(count * MemoryLayout<Float>.size),
+                mData: UnsafeMutableRawPointer(dst)
+            )
+        )
+        let renderStatus = AudioUnitRender(unit, flags, timeStamp, busNumber, numberFrames, &abl)
+        guard renderStatus == noErr else { return renderStatus }
         pcm.frameLength = numberFrames
 
         let hostTime = timeStamp.pointee.mHostTime != 0 ? timeStamp.pointee.mHostTime : mach_absolute_time()
