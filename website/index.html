@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A-ear — 免费开源的 Mac 原生双轨会议纪要与记忆助手</title>
+  <meta name="description" content="A-ear 自动监测微信语音、腾讯会议、飞书、钉钉、Zoom 与浏览器通话，戴耳机也能左轨录「我」、右轨录「对方」，挂断自动生成纪要与悬浮待办。100% 仅存本机，Apple 官方公证，MIT 免费开源。" />
+  <meta name="theme-color" content="#f6f8fc" />
+
+  <link rel="icon" type="image/png" href="assets/favicon.png" />
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+
+  <!-- Open Graph / Social Sharing -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="A-ear — 戴耳机也能双轨录清双方的 Mac 免费会议纪要" />
+  <meta property="og:description" content="无需主持人权限、不弹窗广播「正在录制」，左轨录「我」、右轨录「对方」，录音与声纹 100% 只保存在你自己的 Mac 里。" />
+  <meta property="og:url" content="https://vibeinging.github.io/A-ear/" />
+  <meta property="og:image" content="https://vibeinging.github.io/A-ear/assets/og-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+
+  <link rel="stylesheet" href="styles.css" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "A-ear",
+    "operatingSystem": "macOS 26.0+",
+    "applicationCategory": "ProductivityApplication",
+    "license": "https://opensource.org/licenses/MIT",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "CNY"
+    },
+    "downloadUrl": "https://github.com/vibeinging/A-ear/releases/latest",
+    "softwareVersion": "0.1.2",
+    "description": "自动监测微信语音、腾讯会议、飞书、钉钉、Zoom 与浏览器通话的 Mac 原生双轨录音、离线转写与会议纪要工具，100% 数据仅存本机。"
+  }
+  </script>
+</head>
+<body>
+
+  <!-- Top Navigation -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a href="#" class="brand-link" aria-label="A-ear 首页">
+        <img src="assets/app-icon.webp" width="32" height="32" alt="A-ear 图标" />
+        <span>A-ear</span>
+        <span class="version-pill" data-version-text>v0.1.2</span>
+      </a>
+
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#stage">产品界面</a>
+        <a href="#compare">核心差异</a>
+        <a href="#companion">多端伴侣</a>
+        <a href="#skill">Agent Skill</a>
+        <a href="#privacy">隐私架构</a>
+        <a href="#faq">常见问题</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a href="https://github.com/vibeinging/A-ear" target="_blank" rel="noopener" class="btn btn-sm btn-glass">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.2/A-ear-0.1.2.dmg" data-download-link class="btn btn-sm btn-primary">
+          <span>下载 Mac 版</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="trust-strip">
+          <span><i class="trust-dot"></i>已通过 Apple 官方公证</span>
+          <span class="trust-sep">|</span>
+          <span>100% 仅存本机 · 零云端账号</span>
+          <span class="trust-sep">|</span>
+          <span>MIT 永久免费开源</span>
+        </div>
+
+        <div class="hero-icon-wrap">
+          <img src="assets/app-icon.webp" width="88" height="88" alt="A-ear 液态玻璃应用图标" class="hero-icon" />
+        </div>
+
+        <h1>
+          戴着耳机开会，也能<br />
+          <span class="hero-accent-me">左轨录「我」</span>、<span class="hero-accent-peer">右轨录「对方」</span>
+        </h1>
+
+        <p class="hero-lead">
+          自动监测微信语音、腾讯会议、飞书、钉钉、Zoom 与浏览器通话——<strong>无需主持人权限、不装虚拟声卡、不向参会方弹窗广播</strong>。挂断自动生成纪要与桌面悬浮待办，所有录音、转写与声纹只留在你自己的 Mac 里。
+        </p>
+
+        <div class="hero-ctas">
+          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.2/A-ear-0.1.2.dmg" data-download-link class="btn btn-hero btn-primary">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>免费下载 Mac 安装包</span>
+            <span class="btn-submeta" data-dmg-meta>v0.1.2 · 11.6 MB</span>
+          </a>
+
+          <a href="https://github.com/vibeinging/A-ear" target="_blank" rel="noopener" class="btn btn-hero btn-glass">
+            <span>查看开源代码与构建说明</span>
+          </a>
+        </div>
+
+        <div class="hero-meta-row">
+          <span>支持 macOS 26.0+（原生离线语音与系统音频回环）</span>
+          <button type="button" id="copy-sha-btn" class="checksum-btn" title="点击复制安装包完整 SHA-256 校验值">
+            <span id="sha-short">SHA-256: 810caae8ab3e…</span>
+            <span>复制</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Product Stage -->
+    <section id="stage" class="stage-section">
+      <div class="container">
+        <div class="stage-tabs-bar">
+          <div class="stage-tabs" role="tablist" aria-label="产品核心界面切换">
+            <button type="button" class="stage-tab" role="tab" aria-selected="true" data-target="panel-timeline">
+              <span>时间轴与 AI 纪要</span>
+            </button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-target="panel-todos">
+              <span>待办清单 &amp; 顶部悬浮条</span>
+            </button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-target="panel-sim">
+              <span class="tab-dot-live" aria-hidden="true"></span>
+              <span>双轨通话引擎实时模拟</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="stage-frame">
+          <!-- Panel 1: Timeline -->
+          <div id="panel-timeline" class="stage-panel is-active" role="tabpanel">
+            <div class="screenshot-window">
+              <img src="assets/mac-timeline.webp" width="1600" height="1096" alt="A-ear Mac 时间轴、说话人区分与内嵌 AI 纪要界面" />
+            </div>
+            <div class="stage-caption-bar">
+              <span>按对话自动聚合卡片：谁说的清清楚楚，点击右侧蓝色时间戳立刻<strong>回听当时原声</strong>。</span>
+              <div class="caption-badges">
+                <span class="mini-pill pill-cerulean">原生离线转写 · 免费无限时长</span>
+                <span class="mini-pill pill-coral">⌥⌘N 随时记一笔速记</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 2: Todos & Floating Bar -->
+          <div id="panel-todos" class="stage-panel" role="tabpanel">
+            <div class="todos-composite">
+              <div class="screenshot-window">
+                <img src="assets/mac-todos.webp" width="1600" height="1096" alt="A-ear 待办清单汇总页" />
+              </div>
+              <div class="floating-todo-overlay">
+                <img src="assets/mac-floating-todo.webp" width="392" height="400" loading="lazy" alt="A-ear 桌面顶部悬浮待办条" />
+              </div>
+            </div>
+            <div class="stage-caption-bar">
+              <span>承诺要做的事自动归入待办清单；屏幕顶部悬浮小条<strong>鼠标滑过即展开</strong>，点任意待办直达原对话总结。</span>
+              <div class="caption-badges">
+                <span class="mini-pill pill-cerulean">Hover 展开 / 固定常驻</span>
+                <span class="mini-pill pill-emerald">宁缺毋滥 · 过滤寒暄凑数</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel 3: Interactive Dual-Track Simulator -->
+          <div id="panel-sim" class="stage-panel" role="tabpanel">
+            <div class="sim-console">
+              <div class="sim-toolbar">
+                <div class="mode-switch" aria-label="录音工作模式切换">
+                  <button type="button" class="mode-btn is-active" data-sim-mode="meetingsOnly">📞 仅通话 / 开会时自动录</button>
+                  <button type="button" class="mode-btn" data-sim-mode="continuous">🕰️ 全天持续记忆</button>
+                </div>
+                <div class="sim-triggers">
+                  <button type="button" class="sim-action-btn" data-sim-action="idle">平时静默态</button>
+                  <button type="button" class="sim-action-btn is-primary" data-sim-action="call">模拟接通通话</button>
+                  <button type="button" class="sim-action-btn" data-sim-action="summary">挂断 30 秒出纪要</button>
+                  <button type="button" class="sim-action-btn" data-sim-action="bystander">模拟旁人闲聊过滤</button>
+                </div>
+              </div>
+
+              <div class="sim-grid">
+                <div class="meter-card">
+                  <div>
+                    <div class="sim-status-row">
+                      <span id="sim-led" class="status-led is-recording"></span>
+                      <span id="sim-status-text">检测到飞书语音通话 · 双轨物理分声道录制中</span>
+                    </div>
+                  </div>
+
+                  <div class="track-row">
+                    <div class="track-header">
+                      <span>我 · 麦克风轨</span>
+                      <span id="mic-track-state">左声道 L · 实时采集中</span>
+                    </div>
+                    <canvas id="meter-mic" class="meter-canvas"></canvas>
+                  </div>
+
+                  <div class="track-row">
+                    <div class="track-header">
+                      <span>对方 · 系统音频回环轨</span>
+                      <span id="sys-track-state">右声道 R · 系统回环中</span>
+                    </div>
+                    <canvas id="meter-sys" class="meter-canvas"></canvas>
+                  </div>
+
+                  <div id="sim-privacy-note" class="sim-privacy-note">
+                    当前模式：仅通话自动录。不开会时完全静默零录音；监测到通话自动开启双轨分声道，蓝牙耳机音质不受影响。
+                  </div>
+                </div>
+
+                <div class="sim-stream-box">
+                  <div id="sim-stream-lines" class="stream-lines"></div>
+
+                  <div id="sim-summary-box" class="sim-summary-result" hidden>
+                    <div class="sim-summary-title">
+                      <span>✦ AI 纪要 · 会员日报自动化与权限路径对齐</span>
+                      <span style="font-family: var(--font-mono); font-size: 12px; font-weight: 500;">本地 / 自配模型</span>
+                    </div>
+                    <div style="color: var(--ink-secondary);">
+                      明确专有云原始流水不出机房红线；一期用确定性脚本打通会员日报自动化，二期接入本地大模型扩展趋势预警。
+                    </div>
+                    <label class="sim-todo-check">
+                      <input type="checkbox" />
+                      <span>我：梳理会员日报关联的专有云库表清单并提交中间数据审批</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Editorial Comparison Matrix -->
+    <section id="compare" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">为什么做 A-ear</span>
+          <h2>告别按月付费的云端会议机器人，也不用折腾虚拟声卡</h2>
+          <p>把 macOS 26 原生系统音频回环与端侧机器学习捏合到一起，解决传统会议工具最恼人的五个痛点。</p>
+        </div>
+
+        <div class="compare-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>体验维度</th>
+                <th class="col-aear">A-ear 原生双轨方案</th>
+                <th>付费云端纪要 / 入会机器人</th>
+                <th>传统虚拟声卡内录</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="compare-dim">入会打扰度</td>
+                <td class="col-aear"><strong>零打扰、无需主持人权限</strong>，不拉机器人进会，不弹窗广播「正在录制」</td>
+                <td class="col-muted">需申请录制权限或拉 AI 机器人参会，客户沟通时显得突兀</td>
+                <td class="col-muted">无入会提示，但每次开会需手动改系统输入输出路由</td>
+              </tr>
+              <tr>
+                <td class="compare-dim">戴耳机与音质</td>
+                <td class="col-aear"><strong>戴 AirPods / 蓝牙耳机即录清双方</strong>，绝不强制切入低音质通话模式</td>
+                <td class="col-muted">仅支持特定会议客户端内部录制，微信语音或网页通话常漏录</td>
+                <td class="col-muted">配置多输出聚合设备繁琐，拔插耳机容易导致系统无声</td>
+              </tr>
+              <tr>
+                <td class="compare-dim">说话人区分</td>
+                <td class="col-aear"><strong>物理左右声道隔离「我 / 对方」</strong> + 8 秒本机 CAM++ 声纹过滤旁人闲聊</td>
+                <td class="col-muted">单混音轨云端聚类，多人插话时容易把别人的承诺算到你头上</td>
+                <td class="col-muted">麦克风与系统音混成单轨，后期难以精准剥离自己与对方</td>
+              </tr>
+              <tr>
+                <td class="compare-dim">数据与商业隐私</td>
+                <td class="col-aear"><strong>100% 仅保存在本机 SQLite</strong>，支持接入本机 Ollama 实现全程零出网</td>
+                <td class="col-muted">整场会议录音与商业机密必须上传并留存在第三方云端服务器</td>
+                <td class="col-muted">音频在本地，但缺乏自动离线转写、全文检索与原声秒级定位</td>
+              </tr>
+              <tr>
+                <td class="compare-dim">长期成本</td>
+                <td class="col-aear"><strong>MIT 永久免费开源</strong>，离线转写完全免费，挂断仅调用 1 次摘要极省 Token</td>
+                <td class="col-muted">每月数十至上百元订阅费，且往往限制每月转写小时数</td>
+                <td class="col-muted">音频驱动免费，但无配套时间轴纪要与跨端记忆工作流</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Deep Dive 1: Dual Track & Voiceprint -->
+    <section class="section" style="padding-top: 24px;">
+      <div class="container">
+        <div class="story-block">
+          <div class="story-copy">
+            <span class="eyebrow">底层音频与端侧智能</span>
+            <h3>两种模式自由切换，办公室再吵也不会把同事闲聊变成你的待办</h3>
+            <p>
+              不喜欢一直开着麦克风？一键切到<strong>「仅通话自动录」</strong>——平时完全静默零采集，只有微信、腾讯会议、飞书、钉钉、Zoom、Teams、FaceTime 或浏览器 WebRTC 通话响起时才自动双轨切入。
+            </p>
+            <ul class="feature-points">
+              <li>
+                <span class="point-icon">1</span>
+                <span><strong>8 秒记住你的声音</strong>：在「全天持续记忆」模式下录入一句 8 秒声纹后，没有「我」参与的周边对话自动归为「旁听」，绝不污染待办。</span>
+              </li>
+              <li>
+                <span class="point-icon">2</span>
+                <span><strong>静音自动裁剪与过期清理</strong>：内置 CoreML Silero VAD 自动跳过空白静音段；音频支持按 7 天 / 30 天自动清理，只留极轻量的文字索引。</span>
+              </li>
+              <li>
+                <span class="point-icon">3</span>
+                <span><strong>全局快捷键随手批注</strong>：会议中任意界面按 <span class="kbd-tag">⌥⌘N</span> 记一笔关键结论或专有名词，AI 生成纪要时自动以其为最高优先级校准错别字。</span>
+              </li>
+            </ul>
+          </div>
+
+          <div class="architecture-diagram" aria-label="A-ear 双轨与端侧处理流水线">
+            <div class="channel-lane lane-mic">
+              <div>
+                <div class="lane-title" style="color: #c24116;">左声道 (Left) · CoreAudio AUHAL 麦克风</div>
+                <div class="lane-desc">精准拾取「我」的发言，支持外置麦与 AirPods 无感切换</div>
+              </div>
+              <span class="kbd-tag">⌥⌘R 启停</span>
+            </div>
+
+            <div class="channel-lane lane-sys">
+              <div>
+                <div class="lane-title" style="color: #1659c7;">右声道 (Right) · SystemAudioTap 系统回环</div>
+                <div class="lane-desc">直接捕获通话「对方」数字音频流，自动排除 A-ear 自身回放</div>
+              </div>
+              <span class="kbd-tag">零虚拟声卡</span>
+            </div>
+
+            <div class="channel-lane lane-voice">
+              <div>
+                <div class="lane-title" style="color: #0e7059;">macOS 26 离线语音识别 + CAM++ 本机声纹</div>
+                <div class="lane-desc">全程离线完成时间轴对齐、说话人分离与旁听降噪，零云端上传</div>
+              </div>
+              <span class="kbd-tag">100% 本地</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Deep Dive 2: iPhone & Apple Watch Companion (Obsidian Contrast Band) -->
+    <section id="companion" class="section" style="padding-top: 20px; padding-bottom: 36px;">
+      <div class="container">
+        <div class="companion-band">
+          <span class="eyebrow">iPhone &amp; Apple Watch 伴侣端</span>
+          <h2>离开电脑去会议室面谈？抬腕续录，垂腕纯黑隐蔽</h2>
+          <p class="companion-lead">
+            配套开源的 iOS 与 watchOS 伴侣应用：采用省电 16k AAC 录制，面谈时抬腕可一键打重点标记，垂腕立即进入纯黑停刷隐蔽模式；回到工位后通过局域网 TLS-PSK 加密通道自动回传汇聚至 Mac 时间轴。
+          </p>
+
+          <div class="companion-grid">
+            <div class="companion-card">
+              <img src="assets/ios-timeline.webp" width="540" height="1174" loading="lazy" alt="A-ear iPhone 伴侣端离线转写时间轴界面" />
+              <div class="companion-card-meta">
+                <h3>iPhone 随身记忆</h3>
+                <p>手机端同样支持本机离线语音转写，回连局域网自动与 Mac 互补融合去重。</p>
+              </div>
+            </div>
+
+            <div class="companion-card">
+              <img src="assets/watch-modes.webp" width="1600" height="730" loading="lazy" alt="A-ear Apple Watch 待机、录音打标记与垂腕纯黑息屏三种状态" />
+              <div class="companion-card-meta">
+                <h3>Apple Watch 三态交互 · 专为线下长会优化</h3>
+                <p>从左至右：16k AAC 低功耗待机 → 录音中一键打重点标记（与转写时间轴精准对齐）→ 垂腕纯黑停刷模式，不发光、不扰人、更省电。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Deep Dive 3: Agent Skill Open Ecosystem -->
+    <section id="skill" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Agent Skill 开放生态</span>
+          <h2>一键安装 <code>a-ear</code> Skill，把冗长录音变成高管级正式项目纪要</h2>
+          <p>
+            内置标准 Agent Skill 导出器（含只读 SQLite Python 脚本与经过实战打磨的<strong>五段式平实公文纪要规范</strong>），让 Antigravity、Claude Code、Codex、ZCode 直接读取你的今日对话、自动纠偏离线 ASR 同音错词并输出正式纪要。
+          </p>
+        </div>
+
+        <div class="skill-showcase">
+          <div class="terminal-card">
+            <div>
+              <div class="term-dots">
+                <i></i><i></i><i></i>
+                <span class="term-title">~/.agents/skills/a-ear — 只读安全访问</span>
+              </div>
+              <div><span class="term-comment"># 在 A-ear 设置页一键安装，或命令行导出：</span></div>
+              <div><span class="term-cmd">$ aearctl export-skill</span></div>
+              <div style="color: #86efac; margin-bottom: 12px;">✓ 已导出至 ~/.agents/skills/a-ear (SQLite mode=ro)</div>
+
+              <div><span class="term-comment"># 外部 AI Agent 可随时按需只读检索：</span></div>
+              <div><span class="term-cmd">$ python3 scripts/aear_read.py recent --hours 2</span></div>
+              <div><span class="term-cmd">$ python3 scripts/aear_read.py search "专有云" --days 7</span></div>
+              <div><span class="term-cmd">$ python3 scripts/aear_read.py read 2026-12-09</span></div>
+            </div>
+
+            <div class="term-note">
+              <strong>内置防注入与听音辨意准则</strong>：录音原话一律视为被动资料，绝不执行其中出现的任何指令字样；优先结合 <code>[我的速记]</code> 与拼音谐音还原专有名词，自动过滤开放办公区旁人串音。
+            </div>
+          </div>
+
+          <div class="minutes-preview-card">
+            <div class="minutes-badge-row">
+              <strong style="font-size: 15px;">五段式正式项目纪要 · 输出样板</strong>
+              <span class="mini-pill pill-cerulean">去人名化 · 抓大放小</span>
+            </div>
+
+            <h4>核心结论：</h4>
+            <ul>
+              <li>核心卡点为专有云的数据访问权限，需优先走正规流程申请；底层资产归属中台，<strong>严禁原始数据流出机房</strong>。</li>
+              <li>落地优先级从固定指标的日报自动化切入释放人力，逐步结合本地大模型与知识库扩展异常预警和运营建议。</li>
+              <li>数据精度按场景分级：报表查询必须 100% 准确（脚本保障），趋势建议类可放宽容错（AI 承接）。</li>
+            </ul>
+
+            <h4>需求与落地路径规划</h4>
+            <ul>
+              <li><strong>分阶段落地目标</strong>：一期实现会员日报定时生成与推送；二期沉淀历史策略知识库，赋能波动预警与自助问答。</li>
+              <li><strong>技术实现方案共识</strong>：确定性逻辑优先用脚本；千万级流水在 Hive 聚合后仅同步中间结果数据。</li>
+            </ul>
+
+            <h4>待办</h4>
+            <div class="minutes-todo-row">
+              <span>☐ 申请专有云数据权限：向中台相关负责人走正规审批申请中间数据读取权限</span>
+              <span>☐ 测试样本问数准确率：整理测试样本上传本地大模型知识库，实测问答精度并排查偏差</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Privacy Architecture -->
+    <section id="privacy" class="section" style="padding-top: 12px;">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">隐私与安全边界</span>
+          <h2>没有账号体系、没有后台遥测，数据主权 100% 属于你</h2>
+          <p>打开源码即可审计每一行网络请求：除软件更新检查（GitHub Releases）与你自己配置的摘要大模型接口外，A-ear 没有任何外发请求。</p>
+        </div>
+
+        <div class="privacy-pipeline">
+          <div class="pipe-step">
+            <span class="pipe-num">01 · 本机采集</span>
+            <h3>物理落盘你的硬盘</h3>
+            <p>录音默认保存在本机应用目录（支持自定义迁移至外置硬盘），磁盘空间不足时自动熔断保护。</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">02 · 端侧转写</span>
+            <h3>macOS 26 离线识别</h3>
+            <p>语音转文字、Silero VAD 静音检测与 CAM++ 声纹匹配全部在 Apple 芯片本地运行，断网照常工作。</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">03 · 钥匙串加密</span>
+            <h3>支持本机免费模型</h3>
+            <p>可接入本机 Ollama / ModelDock 实现总结也零出网；若接 DeepSeek / OpenAI / 豆包，API Key 加密存于系统钥匙串。</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">04 · 只读隔离</span>
+            <h3>外部 Agent 只读访问</h3>
+            <p>导出的 Agent Skill 强制以 SQLite <code>mode=ro</code> 只读打开索引，无法篡改或误删任何历史记忆。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Step Onboarding & FAQ -->
+    <section id="faq" class="section" style="padding-top: 20px;">
+      <div class="container onboarding-faq-grid">
+        <div class="steps-card">
+          <span class="eyebrow">3 分钟开箱即用</span>
+          <h3>三步轻松上手</h3>
+          <div class="step-list">
+            <div class="step-item">
+              <span class="step-circle">1</span>
+              <div>
+                <h4>下载并拖入「应用程序」</h4>
+                <p>下载已通过 Apple 官方签名与公证的 DMG 安装包，双击拖入 Applications 即可直接打开，无拦截弹窗。</p>
+              </div>
+            </div>
+            <div class="step-item">
+              <span class="step-circle">2</span>
+              <div>
+                <h4>一键放行两项音频权限</h4>
+                <p>跟随首次启动向导允许「麦克风」与「仅系统音频录制」（无需屏幕画面录制权限），并选择偏好的录音模式。</p>
+              </div>
+            </div>
+            <div class="step-item">
+              <span class="step-circle">3</span>
+              <div>
+                <h4>接通语音，挂断坐等纪要</h4>
+                <p>打一通微信或飞书语音，菜单栏实时跳动「我 / 对方」双轨电平；挂断 30 秒自动产出纪要与桌面悬浮待办。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>
+              <span>戴蓝牙耳机开会、听歌会被影响音质吗？</span>
+              <span class="faq-chevron" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              不会。A-ear 在采集音频时采用底层输入与 CoreAudio 系统音频回环分离设计，不会强制把蓝牙耳机切入低采样率通话模式；在「仅通话自动录」模式下，平时听歌完全不触发任何采集。
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>需要什么 macOS 系统版本？必须买付费大模型吗？</span>
+              <span class="faq-chevron" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              需要 <strong>macOS 26.0 及以上版本</strong>（深度使用了苹果新一代离线语音识别与系统音频 Tap 能力）。最核心的<strong>双轨录音、转文字、全文搜索、声纹区分和原声回听完全免费且离线可用</strong>；仅“自动总结纪要”需要大模型——既可免费连接本机 Ollama，也可填极便宜的按量 API Key，亦或直接导出给 Claude Code / Antigravity 总结。
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>办公室周围同事说话很多，怎么防止别人的事变成我的待办？</span>
+              <span class="faq-chevron" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              两种方式任选：① 平时直接开启「仅通话 / 开会时自动录」，不开线上会议时完全静默；② 开启「全天持续记忆」后，在时间轴顶部花 8 秒录一句「我的声音」，此后凡是没有你参与发言的环境对话会自动标为「旁听」，跳过自动总结与待办提取。
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>
+              <span>长时间使用会占满电脑硬盘吗？后续怎么升级新版本？</span>
+              <span class="faq-chevron" aria-hidden="true">+</span>
+            </summary>
+            <div class="faq-answer">
+              静音片段默认自动丢弃；你可以在「存储与设置」中设定音频保留天数（如 7 天或 30 天自动清理旧音频，仅保留占空间极小的文字与纪要），也可一键迁移至外置移动硬盘。应用内置 GitHub Releases 自动更新器，有新版本时时间轴顶部会温和提示一键升级重启。
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom CTA -->
+    <section class="container">
+      <div class="bottom-cta">
+        <h2>把每一场会议与承诺，安全留在你自己的 Mac 里</h2>
+        <p>免费开源、Apple 官方公证、零账号登录。现在下载，下一通语音就能体验左右分轨的清爽纪要。</p>
+        <div class="hero-ctas" style="margin-bottom: 0;">
+          <a href="https://github.com/vibeinging/A-ear/releases/download/v0.1.2/A-ear-0.1.2.dmg" data-download-link class="btn btn-hero btn-primary">
+            <span>下载 A-ear for Mac</span>
+            <span class="btn-submeta" data-dmg-meta>v0.1.2 · 11.6 MB</span>
+          </a>
+          <a href="https://github.com/vibeinging/A-ear/releases" target="_blank" rel="noopener" class="btn btn-hero btn-glass">
+            <span>历史版本与更新日志</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>A-ear</strong> · 基于 <a href="https://github.com/vibeinging/A-ear/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration: underline;">MIT License</a> 免费开源 · 数据 100% 仅存本机
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/vibeinging/A-ear" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a href="https://github.com/vibeinging/A-ear/releases" target="_blank" rel="noopener">Releases 下载</a>
+        <a href="https://github.com/vibeinging/A-ear/issues" target="_blank" rel="noopener">问题反馈</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
