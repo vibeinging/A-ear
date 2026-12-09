@@ -7,6 +7,7 @@ import SwiftUI
 struct TranscriptTimelineView: View {
     @ObservedObject var recorder: RecorderController
     @ObservedObject var transcript: TranscriptController
+    @ObservedObject var updater: AppUpdateController
     var openSkillHub: () -> Void
     var openSettings: () -> Void
 
@@ -18,6 +19,7 @@ struct TranscriptTimelineView: View {
     @State private var newSpeakerName = ""
     @State private var hoveredSegmentID: Int64?
     @State private var enrollingSpeaker: SpeakerRecord?
+    @State private var triggeredUpdateHere = false
     @AppStorage("aear.dismissedSelfVoicePrompt") private var dismissedSelfVoicePrompt = false
 
     private enum TaggingTarget: Identifiable {
@@ -36,6 +38,7 @@ struct TranscriptTimelineView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 headerBar
+                updateBannerView
                 if transcript.readiness != .ready {
                     ReadinessBanner(transcript: transcript)
                 }
@@ -69,6 +72,164 @@ struct TranscriptTimelineView: View {
         }
         .sheet(item: $enrollingSpeaker) { speaker in
             VoiceEnrollmentSheet(speaker: speaker, recorder: recorder, transcript: transcript)
+        }
+    }
+
+    @ViewBuilder
+    private var updateBannerView: some View {
+        switch updater.state {
+        case .available(let release) where updater.dismissedTag != release.tagName:
+            let firstLine = release.notes
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "-#* ")) }
+                .first { !$0.isEmpty }
+                ?? "点击一键下载、校验签名并自动重启升级。"
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(AearTheme.ceruleanSoft)
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(AearTheme.cerulean)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("发现新版本 v\(release.version.description)")
+                            .font(AearFont.bodySemibold)
+                            .foregroundStyle(.primary)
+                        if release.dmgByteCount > 0 {
+                            Text("· \(ByteSize.string(release.dmgByteCount))")
+                                .font(AearFont.meta)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(firstLine)
+                        .font(AearFont.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 10)
+
+                Link("更新日志", destination: release.htmlURL)
+                    .font(AearFont.metaMedium)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    triggeredUpdateHere = true
+                    updater.downloadAndInstall(release)
+                } label: {
+                    Label("立即更新", systemImage: "arrow.down")
+                        .font(AearFont.metaMedium)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(AearTheme.cerulean, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        updater.dismissBanner(for: release.tagName)
+                    }
+                } label: {
+                    Text("稍后")
+                        .font(AearFont.meta)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(AearTheme.cerulean.opacity(0.28), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+        case .downloading(let release, let progress):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(AearTheme.cerulean)
+                    Text("正在下载 v\(release.version.description)…")
+                        .font(AearFont.calloutMedium)
+                    Spacer()
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(AearFont.mono)
+                        .foregroundStyle(AearTheme.cerulean)
+                }
+                ProgressView(value: progress)
+                    .tint(AearTheme.cerulean)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(AearTheme.cerulean.opacity(0.28), lineWidth: 1)
+            )
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+        case .installing(let release, let step):
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("正在更新至 v\(release.version.description)：\(step)")
+                    .font(AearFont.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(AearTheme.cerulean.opacity(0.28), lineWidth: 1)
+            )
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+        case .error(let message) where triggeredUpdateHere:
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(AearFont.meta)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                Spacer()
+                Button("重试") {
+                    updater.checkNow()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("关闭") {
+                    triggeredUpdateHere = false
+                }
+                .buttonStyle(.plain)
+                .font(AearFont.meta)
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+        default:
+            EmptyView()
         }
     }
 

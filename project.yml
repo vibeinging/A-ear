@@ -16,8 +16,8 @@ settings:
     # 钥匙串里是统一的 Apple Development 证书，xcodegen 的默认值仍指向旧的 Mac Development。
     CODE_SIGN_IDENTITY: "Apple Development"
     DEVELOPMENT_TEAM: ""
-    MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.1.2"
+    CURRENT_PROJECT_VERSION: "3"
 targets:
   A-ear:
     type: application

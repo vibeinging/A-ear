@@ -40,7 +40,8 @@ struct MenuBarPopover: View {
                         .padding(.vertical, 5)
                         .background(AearTheme.ceruleanSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-                    if let release = updater.availableRelease {
+                    switch updater.state {
+                    case .available(let release):
                         Button {
                             updater.pendingOpenUpdateTab = true
                             open(.settings)
@@ -60,6 +61,32 @@ struct MenuBarPopover: View {
                             .background(AearTheme.ceruleanSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                    case .downloading(_, let progress):
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在下载更新 \(Int((progress * 100).rounded()))%")
+                                .font(AearFont.metaMedium)
+                                .monospacedDigit()
+                            Spacer()
+                        }
+                        .foregroundStyle(AearTheme.cerulean)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(AearTheme.ceruleanSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    case .installing(_, let step):
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在安装更新：\(step)")
+                                .font(AearFont.metaMedium)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .foregroundStyle(AearTheme.cerulean)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(AearTheme.ceruleanSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    default:
+                        EmptyView()
                     }
                     if let issue = issueBanner {
                         issueRow(issue)

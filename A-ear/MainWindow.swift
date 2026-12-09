@@ -235,6 +235,7 @@ struct MainWindow: View {
             TranscriptTimelineView(
                 recorder: recorder,
                 transcript: transcript,
+                updater: updater,
                 openSkillHub: { section = .skill },
                 openSettings: { section = .settings }
             )

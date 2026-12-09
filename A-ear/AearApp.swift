@@ -80,7 +80,7 @@ struct AearApp: App {
                 if launchOverrides.showFloatingTodo {
                     transcript.showFloatingTodoPreview()
                 }
-                updater.checkOnLaunchIfNeeded()
+                updater.startPeriodicChecks()
             }
         }
         .menuBarExtraStyle(.window)

@@ -18,10 +18,13 @@ final class AppUpdateController: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published var pendingOpenUpdateTab = false
+    @Published private(set) var dismissedTag: String? = UserDefaults.standard.string(forKey: "aear.dismissedUpdateTag")
 
     private let lastCheckKey = "aear.lastUpdateCheckMS"
-    private let checkIntervalMS: Int64 = 12 * 60 * 60 * 1000
+    private let dismissedTagKey = "aear.dismissedUpdateTag"
+    private let checkIntervalMS: Int64 = 6 * 60 * 60 * 1000
     private var activeTask: Task<Void, Never>?
+    private var periodicTimer: Timer?
 
     var currentVersion: String {
         let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
@@ -57,6 +60,18 @@ final class AppUpdateController: ObservableObject {
         }
     }
 
+    func startPeriodicChecks() {
+        checkOnLaunchIfNeeded()
+        periodicTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.check(silent: true)
+            }
+        }
+        timer.tolerance = 600
+        periodicTimer = timer
+    }
+
     func checkOnLaunchIfNeeded() {
         let lastMS = Int64(UserDefaults.standard.double(forKey: lastCheckKey))
         let nowMS = DayTime.nowMS()
@@ -64,7 +79,14 @@ final class AppUpdateController: ObservableObject {
         check(silent: true)
     }
 
+    func dismissBanner(for tagName: String) {
+        dismissedTag = tagName
+        UserDefaults.standard.set(tagName, forKey: dismissedTagKey)
+    }
+
     func checkNow() {
+        dismissedTag = nil
+        UserDefaults.standard.removeObject(forKey: dismissedTagKey)
         check(silent: false)
     }
 
