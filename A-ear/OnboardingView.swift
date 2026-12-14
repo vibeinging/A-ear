@@ -1,12 +1,11 @@
 import AVFoundation
 import AearCore
 import AppKit
-import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 /// First-launch onboarding wizard for macOS A-ear: walks new users through privacy principles,
 /// microphone & offline speech model setup, dual-track meeting/calendar enhancements, and optional
-/// iPhone/Watch QR pairing.
+/// built-in AI model configuration.
 struct OnboardingView: View {
     @ObservedObject var recorder: RecorderController
     @ObservedObject var transcript: TranscriptController
@@ -14,7 +13,6 @@ struct OnboardingView: View {
 
     @State private var step = 0
     @State private var micStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-    @State private var showQR = false
     @State private var llmAPIKey = ""
     @State private var enrollingSpeaker: SpeakerRecord?
 
@@ -211,8 +209,11 @@ struct OnboardingView: View {
             permissionRow(
                 symbol: "headphones",
                 title: "仅系统音频录制（录清通话对方声音）",
-                subtitle: recorder.systemAudioTestMessage ?? "点右侧「授权 / 测试」放行后，微信/腾讯/飞书通话自动录下对方声音",
-                isDone: false
+                subtitle: recorder.systemAudioTestMessage
+                    ?? (recorder.hasVerifiedSystemAudio
+                        ? "已授权就绪，微信/腾讯/飞书通话时自动双轨录清对方声音"
+                        : "点右侧「授权 / 测试」放行后，微信/腾讯/飞书通话自动录下对方声音"),
+                isDone: recorder.hasVerifiedSystemAudio || recorder.isSystemAudioActive
             ) {
                 HStack(spacing: 6) {
                     Button {
@@ -414,7 +415,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("接入 AI 大模型（可选）")
                     .font(.system(size: 22, weight: .bold))
-                Text("不填也能 100% 本机离线录音转写；填入自己的 API Key（或连本机 Ollama）后，自动融合纠错 Mac + Watch 重叠内容，并在 App 内一键生成纪要与待办。")
+                Text("不填也能 100% 本机离线录音转写；填入自己的 API Key（或连本机 Ollama）后，通话挂断或对话结束自动生成纪要与可回听待办，并支持同音错字纠错。")
                     .font(AearFont.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -532,7 +533,7 @@ struct OnboardingView: View {
         }
     }
 
-    // MARK: - Step 4: Ready & Optional Mobile Pairing
+    // MARK: - Step 4: Ready & Mac Workflow Tips
 
     private var readyStep: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -556,43 +557,14 @@ struct OnboardingView: View {
                     symbol: "keyboard",
                     color: Color(red: 0.97, green: 0.45, blue: 0.26),
                     title: "全局快捷键：\(recorder.settings.hotkey?.label ?? HotkeyBinding.toggleRecording.label)",
-                    detail: "任意界面下按快捷键即可一键暂停或继续录音。"
+                    detail: "任意界面下按快捷键即可一键暂停或继续录音，也可在「设置 → 录音与通话」里自定义。"
                 )
-            }
-            .padding(16)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-            // Optional iPhone/Watch QR pairing
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("连接 iPhone / Apple Watch（可选）", systemImage: "qrcode")
-                        .font(AearFont.bodyMedium)
-                    Spacer()
-                    Button(showQR ? "收起二维码" : "显示配对二维码") {
-                        withAnimation(.easeInOut(duration: 0.16)) { showQR.toggle() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if showQR, let qr = Self.makeQRCode(LanSecurity.pairingURI(for: recorder.lanPairingCode)) {
-                    HStack(spacing: 14) {
-                        Image(nsImage: qr)
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 96, height: 96)
-                            .padding(6)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        Text("打开 iPhone 端 A-ear「设备与同步 → 扫码配对 Mac」，即可通过 TLS-PSK 双向加密局域网直连（指纹 \(recorder.lanFingerprint)）。")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Text("出门时用 Apple Watch 省电续录，同 Wi-Fi 下自动加密直传 Mac，外出自动走 iCloud 临时邮局接力。")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
-                }
+                featureRow(
+                    symbol: "headphones",
+                    color: Color(red: 0.16, green: 0.68, blue: 0.56),
+                    title: "闭麦听讲座 & 桌面悬浮待办",
+                    detail: "闭麦听培训/直播时可在菜单栏点「电脑声」临时采集电脑声音（自动排除音乐软件）；提取的待办可开启屏幕顶部悬浮条随时勾选与回听原话。"
+                )
             }
             .padding(16)
             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -682,16 +654,5 @@ struct OnboardingView: View {
 
     private func refreshMicStatus() {
         micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-    }
-
-    private static func makeQRCode(_ text: String) -> NSImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(text.utf8)
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage else { return nil }
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let context = CIContext()
-        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
     }
 }

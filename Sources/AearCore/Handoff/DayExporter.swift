@@ -237,10 +237,12 @@ public enum DayExporter {
         speakerDiarization: SpeakerDiarizationProvider = .off
     ) throws -> Output? {
         let segments = try store.segments(onDay: day)
-        let conversations = ConversationGrouper.group(segments)
+        let chunks = try store.chunks(onDay: day)
+        let chunkOrigins = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0.origin) })
+        let callChunkIDs = ConversationGrouper.inferCallChunkIDs(segments: segments, chunks: chunks)
+        let conversations = ConversationGrouper.group(segments, callChunkIDs: callChunkIDs, chunkOrigins: chunkOrigins)
         guard !conversations.isEmpty else { return nil }
 
-        let chunks = try store.chunks(onDay: day)
         let states = try store.transcripts(chunkIDs: chunks.map(\.id))
         var pending = 0
         var failed = 0

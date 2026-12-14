@@ -319,4 +319,190 @@ final class EndToEndFeatureTests: XCTestCase {
             XCTAssertLessThanOrEqual(win.endMS - win.startMS, 45_000)
         }
     }
+
+    func testSFSpeechRecognitionGateSuspendsAndResumesLiveSession() async {
+        final class EventLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ item: String) {
+                lock.lock()
+                items.append(item)
+                lock.unlock()
+            }
+            var snapshot: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+
+        let log = EventLog()
+        let sessionID = UUID()
+        let initial = await SFSpeechRecognitionGate.shared.registerLiveSession(id: sessionID) { suspended in
+            log.append(suspended ? "suspend" : "resume")
+        }
+        XCTAssertFalse(initial)
+        defer {
+            Task { await SFSpeechRecognitionGate.shared.unregisterLiveSession(id: sessionID) }
+        }
+
+        let value = await SFSpeechRecognitionGate.shared.withBatchPriority {
+            log.append("batch")
+            return 42
+        }
+        XCTAssertEqual(value, 42)
+        XCTAssertEqual(log.snapshot, ["suspend", "batch", "resume"])
+    }
+
+    func testVoiceprintServiceIsolatesStereoChannels() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aear-stereo-vp-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let url = dir.appendingPathComponent("stereo.caf")
+        let stereoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 2, interleaved: false)!
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16_000,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        let frames: AVAudioFrameCount = 1_600
+        let buf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: frames)!
+        buf.frameLength = frames
+        let channels = buf.floatChannelData!
+        for i in 0..<Int(frames) {
+            channels[0][i] = 0.5
+            channels[1][i] = -0.25
+        }
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            try file.write(from: buf)
+        }
+
+        let left = try VoiceprintService.readChannel16k(url, channelIndex: 0)
+        let right = try VoiceprintService.readChannel16k(url, channelIndex: 1)
+        XCTAssertEqual(left.count, Int(frames))
+        XCTAssertEqual(right.count, Int(frames))
+        let leftMean = left.reduce(0, +) / Float(left.count)
+        let rightMean = right.reduce(0, +) / Float(right.count)
+        XCTAssertEqual(leftMean, 0.5, accuracy: 0.01)
+        XCTAssertEqual(rightMean, -0.25, accuracy: 0.01)
+    }
+
+    func testSpeechEngineParsesFramedWorkerJSONDespiteStdoutLogs() throws {
+        let sample = FileTranscription(
+            engine: .speechTranscriber,
+            localeIdentifier: "zh-CN",
+            durationMS: 12_000,
+            elapsedMS: 850,
+            segments: [
+                TranscribedSegment(startMS: 1_000, endMS: 3_500, text: "今天先同步一下进度"),
+            ],
+            pauses: [],
+            speech: [SpeechSpan(startMS: 1_000, endMS: 3_500)],
+            skippedRecognition: false,
+            droppedSegments: 0,
+            details: []
+        )
+        let json = try String(decoding: JSONEncoder().encode(sample), as: UTF8.self)
+        let rawStdout = """
+        [11:38:41.877] [INFO] [FluidAudio.DownloadUtils] Host environment: macOS 26.3.1
+        [11:38:41.900] [INFO] [FluidAudio.VadManager] VAD system initialized in 0.02s
+        \(SpeechEngine.workerOutputPrefix)\(json)
+        """
+        let parsed = try SpeechEngine.parseWorkerOutput(Data(rawStdout.utf8))
+        XCTAssertEqual(parsed, sample)
+    }
+
+    func testPreferredAutomaticInputProtectsBluetoothMusicWhenWiredMicAvailable() {
+        let usbMic = InputDevice(
+            id: "usb-1", uid: "usb-1", deviceID: 10,
+            name: "MN108(0.0.3)", manufacturer: "Anker", transport: "USB", isDefault: false
+        )
+        let airPods = InputDevice(
+            id: "bt-1", uid: "bt-1", deviceID: 20,
+            name: "AirPods", manufacturer: "Apple", transport: "蓝牙", isDefault: true
+        )
+        let virtualDev = InputDevice(
+            id: "virt-1", uid: "virt-1", deviceID: 30,
+            name: "WeMeet Audio Device", manufacturer: "Tencent", transport: "虚拟", isDefault: false
+        )
+
+        // When Bluetooth headset becomes macOS default input, still keep wired USB mic to preserve A2DP stereo music.
+        let pickedWithWired = AudioDevices.preferredAutomaticInput(from: [airPods, usbMic, virtualDev])
+        XCTAssertEqual(pickedWithWired?.uid, "usb-1")
+
+        // When Bluetooth headset is the ONLY physical mic, still use it instead of a virtual driver.
+        let pickedBluetoothOnly = AudioDevices.preferredAutomaticInput(from: [airPods, virtualDev])
+        XCTAssertEqual(pickedBluetoothOnly?.uid, "bt-1")
+
+        // When a non-Bluetooth mic is already system default, respect it.
+        let builtInDefault = InputDevice(
+            id: "blt-1", uid: "blt-1", deviceID: 15,
+            name: "MacBook Pro Microphone", manufacturer: "Apple", transport: "内置", isDefault: true
+        )
+        let pickedWiredDefault = AudioDevices.preferredAutomaticInput(from: [usbMic, builtInDefault])
+        XCTAssertEqual(pickedWiredDefault?.uid, "blt-1")
+    }
+
+    func testMeetingDetectorIgnoresNonCallSystemDaemons() {
+        XCTAssertTrue(MeetingDetector.isIgnoredSystemProcess(bundleID: "com.apple.CoreSpeech", executablePath: ""))
+        XCTAssertTrue(MeetingDetector.isIgnoredSystemProcess(bundleID: "com.apple.assistantd", executablePath: ""))
+        XCTAssertTrue(MeetingDetector.isIgnoredSystemProcess(bundleID: "systemsoundserverd", executablePath: "/usr/sbin/systemsoundserverd"))
+        XCTAssertFalse(MeetingDetector.isIgnoredSystemProcess(bundleID: "com.apple.avconferenced", executablePath: ""))
+        XCTAssertFalse(MeetingDetector.isIgnoredSystemProcess(bundleID: "com.google.Chrome.helper", executablePath: ""))
+    }
+
+    func testMeetingDetectorExcludesMediaAlertsAndIdleBrowsers() {
+        // Music, video, and alert apps are excluded.
+        let excludedMedia: [(String, String)] = [
+            ("com.netease.163music", "/Applications/NeteaseMusic.app/Contents/MacOS/NeteaseMusic"),
+            ("com.tencent.QQMusicMac", "/Applications/QQMusic.app/Contents/MacOS/QQMusic"),
+            ("com.apple.Music", "/System/Applications/Music.app/Contents/MacOS/Music"),
+            ("com.spotify.client", "/Applications/Spotify.app/Contents/MacOS/Spotify"),
+            ("com.colliderli.iina", "/Applications/IINA.app/Contents/MacOS/IINA"),
+            ("org.videolan.vlc", "/Applications/VLC.app/Contents/MacOS/VLC"),
+            ("tv.danmaku.bili", "/Applications/Bilibili.app/Contents/MacOS/Bilibili"),
+            ("cn.futu.Niuniu", "/Applications/FutuNiuniu.app/Contents/MacOS/FutuNiuniu"),
+            ("systemsoundserverd", "/usr/sbin/systemsoundserverd"),
+        ]
+        for (bid, path) in excludedMedia {
+            XCTAssertTrue(MeetingDetector.isExcludedMediaOrAlertProcess(bundleID: bid, executablePath: path), "Expected \(bid) to be excluded")
+        }
+
+        // Known call/meeting apps must NEVER be excluded.
+        let callApps: [(String, String)] = [
+            ("com.tencent.xinWeChat", "/Applications/WeChat.app/Contents/MacOS/WeChat"),
+            ("com.tencent.meeting", "/Applications/TencentMeeting.app/Contents/MacOS/TencentMeeting"),
+            ("com.bytedance.macos.feishu", "/Applications/Feishu.app/Contents/MacOS/Feishu"),
+            ("com.tencent.qq", "/Applications/QQ.app/Contents/MacOS/QQ"),
+            ("com.alibaba.DingTalkMac", "/Applications/DingTalk.app/Contents/MacOS/DingTalk"),
+            ("us.zoom.xos", "/Applications/zoom.us.app/Contents/MacOS/zoom.us"),
+            ("com.apple.avconferenced", "/usr/libexec/avconferenced"),
+        ]
+        for (bid, path) in callApps {
+            XCTAssertFalse(MeetingDetector.isExcludedMediaOrAlertProcess(bundleID: bid, executablePath: path), "Call app \(bid) must never be excluded")
+            XCTAssertFalse(MeetingDetector.isWebBrowserProcess(bundleID: bid, executablePath: path), "Call app \(bid) must never be treated as a browser")
+        }
+
+        // Browsers and WebKit GPU audio helpers match isWebBrowserProcess.
+        let browsers: [(String, String)] = [
+            ("com.google.Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("com.google.Chrome.helper", "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"),
+            ("com.apple.Safari", "/Applications/Safari.app/Contents/MacOS/Safari"),
+            ("com.apple.WebKit.GPU", "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU"),
+            ("com.microsoft.edgemac", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("company.thebrowser.Browser", "/Applications/Arc.app/Contents/MacOS/Arc"),
+            ("org.mozilla.firefox", "/Applications/Firefox.app/Contents/MacOS/firefox"),
+            ("com.brave.Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        ]
+        for (bid, path) in browsers {
+            XCTAssertTrue(MeetingDetector.isWebBrowserProcess(bundleID: bid, executablePath: path), "Expected \(bid) to be identified as a browser")
+        }
+        XCTAssertFalse(MeetingDetector.isWebBrowserProcess(bundleID: "com.tinyspeck.slackmacgap", executablePath: ""))
+        XCTAssertFalse(MeetingDetector.isWebBrowserProcess(bundleID: "com.hnc.Discord", executablePath: ""))
+    }
 }

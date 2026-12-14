@@ -261,9 +261,15 @@ struct TranscriptTimelineView: View {
                             .foregroundStyle(AearTheme.cerulean)
                     }
                     if transcript.failed > 0 {
-                        Text("· \(transcript.failed) 失败")
-                            .font(AearFont.meta)
-                            .foregroundStyle(.orange)
+                        Button {
+                            transcript.retryFailed()
+                        } label: {
+                            Text("· \(transcript.failed) 失败（点此重试）")
+                                .font(AearFont.meta)
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.plain)
+                        .help("重新转写失败的录音分段")
                     }
                     Spacer()
                 }
@@ -824,6 +830,7 @@ private struct ConversationDetailPane: View {
     let onEnrollSelf: () -> Void
 
     @State private var copied = false
+    @State private var copiedSummary = false
     @State private var isAnnotating = false
     @State private var annotationDraft = ""
     @State private var isTranscriptExpanded = true
@@ -967,11 +974,14 @@ private struct ConversationDetailPane: View {
             .buttonStyle(.plain)
 
             Button {
-                copyText(transcript.formatConversation(meta.conversation))
+                let payload = meta.summary != nil
+                    ? transcript.formatFullConversationMarkdown(meta)
+                    : transcript.formatConversation(meta.conversation)
+                copyText(payload)
                 copied = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copied = false }
             } label: {
-                Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                Label(copied ? "已复制" : (meta.summary != nil ? "复制全文" : "复制原话"), systemImage: copied ? "checkmark" : "doc.on.doc")
                     .font(AearFont.metaMedium)
                     .foregroundStyle(copied ? AearTheme.cerulean : .primary)
                     .padding(.horizontal, 10)
@@ -979,8 +989,36 @@ private struct ConversationDetailPane: View {
                     .background(Color.primary.opacity(0.055), in: Capsule())
             }
             .buttonStyle(.plain)
+            .help(meta.summary != nil ? "复制完整 AI 纪要与原话逐字稿" : "复制本场原话逐字稿")
 
             Menu {
+                if let summary = meta.summary {
+                    Button {
+                        copyText(TranscriptController.formatSummaryText(
+                            title: meta.displayTitle,
+                            day: meta.conversation.segments.first?.day ?? transcript.day,
+                            startMS: meta.conversation.startMS,
+                            endMS: meta.conversation.endMS,
+                            summary: summary,
+                            notes: meta.notes
+                        ))
+                    } label: {
+                        Label("仅复制 AI 纪要（适合发群）", systemImage: "doc.text")
+                    }
+                }
+                Button {
+                    copyText(transcript.formatConversation(meta.conversation))
+                } label: {
+                    Label("仅复制原话逐字稿", systemImage: "text.alignleft")
+                }
+                Button {
+                    exportMarkdown(meta)
+                } label: {
+                    Label("导出 Markdown 文件…", systemImage: "square.and.arrow.up")
+                }
+
+                Divider()
+
                 Button {
                     transcript.refineConversation(meta.conversation)
                 } label: {
@@ -1060,6 +1098,28 @@ private struct ConversationDetailPane: View {
                     .font(AearFont.meta)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button {
+                    copyText(TranscriptController.formatSummaryText(
+                        title: meta.displayTitle,
+                        day: meta.conversation.segments.first?.day ?? transcript.day,
+                        startMS: meta.conversation.startMS,
+                        endMS: meta.conversation.endMS,
+                        summary: summary,
+                        notes: meta.notes
+                    ))
+                    copiedSummary = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { copiedSummary = false }
+                } label: {
+                    Label(copiedSummary ? "已复制纪要" : "复制纪要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(AearTheme.cerulean)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AearTheme.ceruleanSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("一键复制结构化纪要、要点与待办，可直接粘贴发群")
+
                 Button {
                     transcript.summarizeConversation(meta.conversation)
                 } label: {
@@ -1241,6 +1301,21 @@ private struct ConversationDetailPane: View {
     private func copyText(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func exportMarkdown(_ meta: ConversationItemMeta) {
+        let dayKey = meta.conversation.segments.first?.day ?? transcript.day
+        let sanitizedTitle = meta.displayTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "\(dayKey)-\(sanitizedTitle.isEmpty ? "会议纪要" : sanitizedTitle).md"
+        panel.prompt = "导出"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let content = transcript.formatFullConversationMarkdown(meta)
+        try? content.write(to: url, atomically: true, encoding: .utf8)
     }
 }
 
@@ -1599,6 +1674,21 @@ private struct TimelineSentenceRow: View {
     private func copyText(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func exportMarkdown(_ meta: ConversationItemMeta) {
+        let dayKey = meta.conversation.segments.first?.day ?? transcript.day
+        let sanitizedTitle = meta.displayTitle
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "\(dayKey)-\(sanitizedTitle.isEmpty ? "会议纪要" : sanitizedTitle).md"
+        panel.prompt = "导出"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let content = transcript.formatFullConversationMarkdown(meta)
+        try? content.write(to: url, atomically: true, encoding: .utf8)
     }
 }
 

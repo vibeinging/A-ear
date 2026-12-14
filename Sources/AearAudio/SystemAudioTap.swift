@@ -154,10 +154,17 @@ public final class SystemAudioTap: @unchecked Sendable {
     }
 
     public enum Scope: Equatable, Sendable {
-        /// All system playback audio, excluding A-ear itself.
+        /// All system playback audio, excluding A-ear itself (used for permission/signal self-test).
         case global
+        /// All system playback audio, excluding the sorted CoreAudio process object IDs
+        /// (A-ear + music/video/alert apps + optional idle browsers).
+        case excluding([AudioObjectID])
         /// Only the given CoreAudio process object IDs (e.g. Tencent Meeting or Feishu).
         case processes([AudioObjectID])
+
+        public static func filteredCalls(excludeIdleBrowsers: Bool) -> Scope {
+            .excluding(MeetingDetector.excludedSystemAudioProcessObjectIDs(excludeIdleBrowsers: excludeIdleBrowsers))
+        }
     }
 
     private let mixer: SystemAudioMixer
@@ -211,6 +218,9 @@ public final class SystemAudioTap: @unchecked Sendable {
         case .global:
             let excluded = MeetingDetector.currentProcessObjectID().map { [$0] } ?? []
             description = CATapDescription(monoGlobalTapButExcludeProcesses: excluded)
+        case .excluding(let ids):
+            let fallback = ids.isEmpty ? (MeetingDetector.currentProcessObjectID().map { [$0] } ?? []) : ids
+            description = CATapDescription(monoGlobalTapButExcludeProcesses: fallback)
         case .processes(let ids):
             if ids.isEmpty {
                 let excluded = MeetingDetector.currentProcessObjectID().map { [$0] } ?? []

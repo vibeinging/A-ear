@@ -179,6 +179,75 @@ final class LLMClientTests: AearTestCase {
         XCTAssertNil(transport.requests.first?.value(forHTTPHeaderField: "Authorization"))
     }
 
+    func testLongConversationUsesTwoStageChunkedSummarizationAndPreservesGlobalLineAnchors() async throws {
+        let day = "2026-12-14"
+        let start = ms(hour: 10, minute: 0, day: day)
+        let total = LLMClient.maxSinglePassSegments + 70 // 820 segments -> 2 Stage-1 windows + 1 Stage-2 synthesis
+        var segments: [SegmentRecord] = []
+        segments.reserveCapacity(total)
+        for i in 0..<total {
+            let offset = Int64(i) * 4_000
+            let isSelf = (i % 2 == 0)
+            let seg = SegmentRecord(
+                id: Int64(1000 + i),
+                chunkID: Int64(1 + i / 100),
+                startMS: start + offset,
+                endMS: start + offset + 3_000,
+                day: day,
+                text: "第\(i + 1)句超长会议讨论内容",
+                speakerID: isSelf ? "spk_self" : nil,
+                speakerLabel: isSelf ? "我" : "对方"
+            )
+            segments.append(seg)
+        }
+        let conv = Conversation(startMS: segments[0].startMS, endMS: segments[total - 1].endMS, segments: segments)
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+        let counter = CounterBox()
+        let transport = MockTransport { _ in
+            let current = counter.next()
+            if current <= 2 {
+                let partJSON = try self.chatCompletionJSON("""
+                {
+                  "summary": "第 \(current) 段讨论核心架构与交付节点。",
+                  "keyPoints": ["第 \(current) 段核心要点"],
+                  "actionItems": [{"owner": "我", "task": "第 \(current) 段待办", "line": \(current == 1 ? 10 : 815)}]
+                }
+                """)
+                return (partJSON, 200)
+            } else {
+                let finalJSON = try self.chatCompletionJSON("""
+                {
+                  "title": "超长架构评审总结",
+                  "summary": "合并两段讨论，确认最终架构与交付时间。",
+                  "keyPoints": ["确认架构方案", "确认测试计划"],
+                  "actionItems": [{"owner": "我", "task": "明天发出最终排期", "line": 815}]
+                }
+                """)
+                return (finalJSON, 200)
+            }
+        }
+
+        let settings = LLMSettings(enabled: true, preset: .ollama)
+        let draft = try await LLMClient.summarizeConversation(conv, settings: settings, apiKey: nil, transport: transport)
+
+        XCTAssertEqual(transport.requests.count, 3, "Expected 2 Stage-1 window digests + 1 Stage-2 synthesis request")
+        XCTAssertEqual(draft.title, "超长架构评审总结")
+        XCTAssertEqual(draft.actionItems.count, 1)
+        // Global line #815 maps to segments[814] (id 1814) even though it came from Stage-1 window #2!
+        XCTAssertEqual(draft.actionItems[0].segmentID, segments[814].id)
+        XCTAssertEqual(draft.actionItems[0].timeMS, segments[814].startMS)
+    }
+
     func testStoreRefinementAndSummariesIntegrateWithSearchDayExporterAndPythonReader() throws {
         let store = try Store(url: StorageLayout.databaseURL)
         let day = "2026-12-07"

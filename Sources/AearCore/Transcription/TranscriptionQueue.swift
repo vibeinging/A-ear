@@ -63,8 +63,10 @@ public actor TranscriptionQueue {
 
     /// Transcribes everything that is waiting. A run already going on is not started again;
     /// it picks up whatever arrived meanwhile, because it looks again after each chunk.
-    public func run() async {
-        guard !isRunning else { return }
+    /// Returns `true` when the run aborted early after hitting `failureLimit` consecutive failures.
+    @discardableResult
+    public func run() async -> Bool {
+        guard !isRunning else { return false }
         isRunning = true
         defer { isRunning = false }
         failuresInARow = 0
@@ -72,6 +74,12 @@ public actor TranscriptionQueue {
               let chunk = (try? store.chunksAwaitingTranscription(limit: 1))?.first {
             await transcribe(chunk)
         }
+        return failuresInARow >= Self.failureLimit
+    }
+
+    /// Chunks with audio that have never been attempted yet (excludes already-failed rows).
+    public func untranscribedCount() -> Int {
+        (try? store.untranscribedChunkCount()) ?? 0
     }
 
     /// Chunks whose audio is there and that still need transcribing, or a retry.

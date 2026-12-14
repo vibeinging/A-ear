@@ -12,7 +12,7 @@ public final class KeepAwake: @unchecked Sendable {
         defer { lock.unlock() }
         guard token == nil else { return }
         token = ProcessInfo.processInfo.beginActivity(
-            options: [.idleSystemSleepDisabled, .userInitiated],
+            options: [.idleSystemSleepDisabled, .background],
             reason: reason
         )
     }

@@ -63,6 +63,7 @@ public final class Store: @unchecked Sendable {
         """,
         "CREATE INDEX IF NOT EXISTS segments_chunk ON segments(chunkID)",
         "CREATE INDEX IF NOT EXISTS segments_day ON segments(day, startMS)",
+        "CREATE INDEX IF NOT EXISTS segments_start ON segments(startMS, id)",
         """
         CREATE TABLE IF NOT EXISTS speakers (
             id TEXT PRIMARY KEY,
@@ -123,6 +124,7 @@ public final class Store: @unchecked Sendable {
             summary TEXT NOT NULL,
             keyPointsJSON TEXT NOT NULL,
             actionItemsJSON TEXT NOT NULL,
+            dismissedTasksJSON TEXT NOT NULL DEFAULT '[]',
             model TEXT NOT NULL,
             updatedMS INTEGER NOT NULL,
             PRIMARY KEY (day, conversationStartMS)
@@ -170,6 +172,10 @@ public final class Store: @unchecked Sendable {
             try db.execute("ALTER TABLE segments ADD COLUMN refinedModel TEXT")
         }
         try db.execute("CREATE INDEX IF NOT EXISTS segments_merged ON segments(mergedIntoID)")
+        let summaryCols = Set(try db.query("PRAGMA table_info(conversation_summaries)", []) { $0.text(1) })
+        if !summaryCols.contains("dismissedTasksJSON") {
+            try db.execute("ALTER TABLE conversation_summaries ADD COLUMN dismissedTasksJSON TEXT NOT NULL DEFAULT '[]'")
+        }
     }
 
     public convenience init() throws {
@@ -405,6 +411,15 @@ public final class Store: @unchecked Sendable {
         return db.changes
     }
 
+    /// The chunks with audio that have never been attempted yet (excludes `.failed`).
+    public func untranscribedChunkCount() throws -> Int {
+        let rows = try db.query(
+            "SELECT COUNT(*) FROM chunks c LEFT JOIN transcripts t ON t.chunkID = c.id WHERE c.audioState = 'kept' AND t.chunkID IS NULL",
+            []
+        ) { $0.integer(0) }
+        return Int(rows.first ?? 0)
+    }
+
     /// The chunks with audio that have not been transcribed or whose attempt failed.
     public func chunksWithoutTranscript() throws -> Int {
         let rows = try db.query(
@@ -421,39 +436,30 @@ public final class Store: @unchecked Sendable {
 
     /// Per-day rollup across both chunks and transcribed segments, newest first.
     public func daySummaries(limit: Int = 60) throws -> [DaySummary] {
+        let clamped = max(0, limit)
+        guard clamped > 0 else { return [] }
         let sql = """
-        WITH all_days AS (
-            SELECT day FROM chunks
-            UNION
-            SELECT day FROM segments
-        ),
-        chunk_stats AS (
-            SELECT day, COALESCE(SUM(durationMS), 0) AS recordedMS, COUNT(*) AS chunkCount
-            FROM chunks
-            GROUP BY day
-        ),
-        seg_stats AS (
-            SELECT day, COUNT(*) AS sentenceCount
-            FROM segments
-            WHERE mergedIntoID IS NULL
-            GROUP BY day
+        WITH recent_days AS (
+            SELECT day FROM (
+                SELECT DISTINCT day FROM chunks
+                UNION
+                SELECT DISTINCT day FROM segments
+            )
+            ORDER BY day DESC
+            LIMIT \(clamped)
         )
         SELECT d.day,
-               COALESCE(c.recordedMS, 0),
-               COALESCE(c.chunkCount, 0),
-               COALESCE(s.sentenceCount, 0)
-        FROM all_days d
-        LEFT JOIN chunk_stats c ON c.day = d.day
-        LEFT JOIN seg_stats s ON s.day = d.day
+               (SELECT COUNT(*) FROM chunks c WHERE c.day = d.day),
+               (SELECT COUNT(*) FROM segments s WHERE s.day = d.day AND s.mergedIntoID IS NULL)
+        FROM recent_days d
         ORDER BY d.day DESC
-        LIMIT \(max(0, limit))
         """
         var summaries = try db.query(sql, []) { s in
             DaySummary(
                 day: s.text(0),
-                recordedMS: s.integer(1),
-                chunkCount: Int(s.integer(2)),
-                sentenceCount: Int(s.integer(3))
+                recordedMS: 0,
+                chunkCount: Int(s.integer(1)),
+                sentenceCount: Int(s.integer(2))
             )
         }
         for i in summaries.indices where summaries[i].chunkCount > 0 {
@@ -463,23 +469,26 @@ public final class Store: @unchecked Sendable {
     }
 
     /// Full-text search over transcribed segments, newest first.
+    /// Splits whitespace-separated keywords using AND semantics so multi-word queries match non-adjacent terms.
     public func searchSegments(
         query: String,
         sinceDay: String? = nil,
         speakerID: String? = nil,
         limit: Int = 100
     ) throws -> [SegmentRecord] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        let escaped = trimmed
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
-        var conditions = [
-            "mergedIntoID IS NULL",
-            "(text LIKE ? ESCAPE '\\' OR COALESCE(refinedText, '') LIKE ? ESCAPE '\\')",
-        ]
-        var values: [SQLValue] = [.text("%\(escaped)%"), .text("%\(escaped)%")]
+        let tokens = Self.searchTokens(from: query)
+        guard !tokens.isEmpty else { return [] }
+        var conditions = ["mergedIntoID IS NULL"]
+        var values: [SQLValue] = []
+        for token in tokens {
+            let escaped = token
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            conditions.append("(text LIKE ? ESCAPE '\\' OR COALESCE(refinedText, '') LIKE ? ESCAPE '\\')")
+            values.append(.text("%\(escaped)%"))
+            values.append(.text("%\(escaped)%"))
+        }
         if let sinceDay, !sinceDay.isEmpty {
             conditions.append("day >= ?")
             values.append(.text(sinceDay))
@@ -490,6 +499,199 @@ public final class Store: @unchecked Sendable {
         }
         let sql = "SELECT \(Self.segmentColumns) FROM segments WHERE \(conditions.joined(separator: " AND ")) ORDER BY startMS DESC, id DESC LIMIT \(max(0, limit))"
         return try db.query(sql, values, Self.readSegment)
+    }
+
+    /// Unified cross-entity search across AI summaries, action items / manual todos, quick notes,
+    /// and transcript segments. When `speakerID` is set, restricts results to segments spoken by that speaker.
+    public func searchAll(
+        query: String,
+        sinceDay: String? = nil,
+        speakerID: String? = nil,
+        limit: Int = 120
+    ) throws -> [GlobalSearchHit] {
+        let tokens = Self.searchTokens(from: query)
+        guard !tokens.isEmpty, limit > 0 else { return [] }
+
+        func matchesAll(_ text: String) -> Bool {
+            tokens.allSatisfy { text.localizedCaseInsensitiveContains($0) }
+        }
+
+        var structuredHits: [GlobalSearchHit] = []
+        if speakerID == nil || speakerID?.isEmpty == true {
+            var daySegmentsCache: [String: [SegmentRecord]] = [:]
+            let summaries = try recentConversationSummaries(limitDays: 0)
+            for record in summaries {
+                if let sinceDay, !sinceDay.isEmpty, record.day < sinceDay { continue }
+                let combinedSummary = ([record.title, record.summary] + record.keyPoints).joined(separator: "\n")
+                if matchesAll(combinedSummary) {
+                    let matchingPoint = record.keyPoints.first(where: { kp in tokens.contains(where: { kp.localizedCaseInsensitiveContains($0) }) })
+                    let snippet: String
+                    if !record.summary.isEmpty {
+                        if let pt = matchingPoint, !tokens.allSatisfy({ record.summary.localizedCaseInsensitiveContains($0) || record.title.localizedCaseInsensitiveContains($0) }) {
+                            snippet = "\(record.summary) · \(pt)"
+                        } else {
+                            snippet = record.summary
+                        }
+                    } else {
+                        snippet = record.keyPoints.joined(separator: " · ")
+                    }
+                    structuredHits.append(GlobalSearchHit(
+                        id: "sum-\(record.day)-\(record.conversationStartMS)",
+                        kind: .summary,
+                        day: record.day,
+                        timeMS: record.conversationStartMS,
+                        conversationStartMS: record.conversationStartMS,
+                        title: record.title,
+                        snippet: snippet
+                    ))
+                }
+
+                for item in record.actionItems {
+                    let todoHaystack = "\(item.owner) \(item.task) \(record.title)"
+                    guard matchesAll(todoHaystack) else { continue }
+                    var matchedSeg: SegmentRecord?
+                    if let segID = item.segmentID {
+                        let daySegs: [SegmentRecord]
+                        if let cached = daySegmentsCache[record.day] {
+                            daySegs = cached
+                        } else {
+                            daySegs = (try? segments(onDay: record.day)) ?? []
+                            daySegmentsCache[record.day] = daySegs
+                        }
+                        matchedSeg = daySegs.first { $0.id == segID }
+                    }
+                    let label = (item.owner.isEmpty || item.owner == "待定") ? item.task : "[\(item.owner)] \(item.task)"
+                    structuredHits.append(GlobalSearchHit(
+                        id: "todo-\(record.day)-\(record.conversationStartMS)-\(item.id)",
+                        kind: .todo,
+                        day: record.day,
+                        timeMS: item.timeMS ?? record.conversationStartMS,
+                        conversationStartMS: record.conversationStartMS,
+                        segment: matchedSeg,
+                        title: record.title,
+                        snippet: label
+                    ))
+                }
+            }
+
+            let manual = try manualTodos()
+            for item in manual {
+                if let sinceDay, !sinceDay.isEmpty, item.day < sinceDay { continue }
+                guard matchesAll("\(item.owner) \(item.task)") else { continue }
+                let label = (item.owner.isEmpty || item.owner == "待定") ? item.task : "[\(item.owner)] \(item.task)"
+                structuredHits.append(GlobalSearchHit(
+                    id: "mtodo-\(item.id)",
+                    kind: .todo,
+                    day: item.day,
+                    timeMS: item.createdMS,
+                    title: "手动待办",
+                    snippet: label
+                ))
+            }
+
+            let notesSQL: String
+            let noteValues: [SQLValue]
+            if let sinceDay, !sinceDay.isEmpty {
+                notesSQL = "SELECT id, createdMS, day, text, conversationStartMS FROM notes WHERE day >= ? ORDER BY createdMS DESC LIMIT 300"
+                noteValues = [.text(sinceDay)]
+            } else {
+                notesSQL = "SELECT id, createdMS, day, text, conversationStartMS FROM notes ORDER BY createdMS DESC LIMIT 300"
+                noteValues = []
+            }
+            let notesRows = try db.query(notesSQL, noteValues) { s in
+                NoteRecord(
+                    id: s.integer(0),
+                    createdMS: s.integer(1),
+                    day: s.text(2),
+                    text: s.text(3),
+                    conversationStartMS: s.isNull(4) ? nil : s.integer(4)
+                )
+            }
+            for note in notesRows where matchesAll(note.text) {
+                structuredHits.append(GlobalSearchHit(
+                    id: "note-\(note.id)",
+                    kind: .note,
+                    day: note.day,
+                    timeMS: note.createdMS,
+                    conversationStartMS: note.conversationStartMS,
+                    title: "我的速记",
+                    snippet: note.text
+                ))
+            }
+        }
+
+        structuredHits.sort { $0.timeMS > $1.timeMS }
+        let cappedStructured = Array(structuredHits.prefix(min(30, limit)))
+        let remaining = max(0, limit - cappedStructured.count)
+        let segHits: [GlobalSearchHit] = remaining > 0
+            ? try searchSegments(query: query, sinceDay: sinceDay, speakerID: speakerID, limit: remaining).map { seg in
+                GlobalSearchHit(
+                    id: "seg-\(seg.id)",
+                    kind: .segment,
+                    day: seg.day,
+                    timeMS: seg.startMS,
+                    segment: seg,
+                    speakerID: seg.speakerID,
+                    speakerLabel: seg.displaySpeaker,
+                    title: "",
+                    snippet: seg.displayText
+                )
+            }
+            : []
+
+        return cappedStructured + segHits
+    }
+
+    private static func searchTokens(from query: String) -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return Array(trimmed.split(whereSeparator: \.isWhitespace).prefix(6).map(String.init))
+    }
+
+    /// Prunes excess diagnostic event logs and ancient expired empty/silent chunks (0 segments)
+    /// to keep the database compact across multi-year daily usage. Never touches chunks with segments.
+    @discardableResult
+    public func pruneHistoricalMetadata(
+        maxEvents: Int = 2_000,
+        emptyChunksBeforeDay: String
+    ) throws -> (eventsDeleted: Int, emptyChunksDeleted: Int) {
+        var eventsDeleted = 0
+        var emptyChunksDeleted = 0
+        try db.transaction {
+            if maxEvents > 0 {
+                try db.execute(
+                    "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+                    [.integer(Int64(maxEvents))]
+                )
+                eventsDeleted = db.changes
+            }
+            if !emptyChunksBeforeDay.isEmpty {
+                try db.execute(
+                    """
+                    DELETE FROM transcripts
+                    WHERE state = 'empty'
+                      AND chunkID IN (
+                          SELECT c.id FROM chunks c
+                          LEFT JOIN segments s ON s.chunkID = c.id
+                          WHERE c.audioState <> 'kept' AND c.day < ? AND s.id IS NULL
+                      )
+                    """,
+                    [.text(emptyChunksBeforeDay)]
+                )
+                try db.execute(
+                    """
+                    DELETE FROM chunks
+                    WHERE audioState <> 'kept'
+                      AND day < ?
+                      AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.chunkID = chunks.id)
+                      AND NOT EXISTS (SELECT 1 FROM transcripts t WHERE t.chunkID = chunks.id)
+                    """,
+                    [.text(emptyChunksBeforeDay)]
+                )
+                emptyChunksDeleted = db.changes
+            }
+        }
+        return (eventsDeleted, emptyChunksDeleted)
     }
 
     /// Most recent `limit` sentences in speaking order (oldest of the batch first).

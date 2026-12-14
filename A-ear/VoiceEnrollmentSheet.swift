@@ -26,6 +26,11 @@ struct VoiceEnrollmentSheet: View {
     @State private var timer: Timer?
     @State private var wasMainRecording = false
     @State private var promptIndex = 0
+    @State private var replaceExisting = true
+
+    private var hasExistingEnrollments: Bool {
+        (transcript.speakerSampleCounts[speaker.id]?.enrolled ?? 0) > 0
+    }
 
     private let selfPrompts: [String] = [
         "“下午有空的时候把这周的安排核对一下，一会儿发你消息。”",
@@ -53,7 +58,7 @@ struct VoiceEnrollmentSheet: View {
                 .buttonStyle(.plain)
             }
 
-            Text("请用平时自然说话的音量和语速，对着当前麦克风（\(recorder.deviceName.isEmpty ? "默认麦克风" : recorder.deviceName)）自然说几句话约 8 秒（可参考下方示例，也可随意说话）：")
+            Text("请用平时自然说话的音量和语速，对着当前麦克风（\(recorder.displayedInputName)）自然说几句话约 8 秒（可参考下方示例，也可随意说话）：")
                 .font(AearFont.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -84,12 +89,29 @@ struct VoiceEnrollmentSheet: View {
 
             switch phase {
             case .ready:
-                HStack(spacing: 10) {
-                    Image(systemName: "waveform")
-                        .foregroundStyle(AearTheme.cerulean)
-                    Text("声纹特征仅保存在本机数据库（192 维向量），不上传任何音频。")
-                        .font(AearFont.meta)
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    if hasExistingEnrollments {
+                        HStack(spacing: 8) {
+                            Text("已有录入声纹")
+                                .font(AearFont.meta)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("", selection: $replaceExisting) {
+                                Text("覆盖重录（推荐）").tag(true)
+                                Text("追加新环境样本").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 220)
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "waveform")
+                            .foregroundStyle(AearTheme.cerulean)
+                        Text("声纹特征仅保存在本机数据库（192 维向量），不上传任何音频。")
+                            .font(AearFont.meta)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
             case .recording:
@@ -294,7 +316,11 @@ struct VoiceEnrollmentSheet: View {
         phase = .processing
         Task {
             do {
-                let result = try await transcript.enrollVoice(for: speaker, samples: samples)
+                let result = try await transcript.enrollVoice(
+                    for: speaker,
+                    samples: samples,
+                    replaceExisting: hasExistingEnrollments && replaceExisting
+                )
                 phase = .done(samplesAdded: result.samplesAdded, relinked: result.relinked)
             } catch {
                 phase = .failed(error.localizedDescription)

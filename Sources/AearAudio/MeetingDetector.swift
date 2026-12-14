@@ -69,7 +69,8 @@ public enum MeetingApp: String, Codable, Equatable, Sendable, CaseIterable {
         if bid.hasPrefix("com.alibaba.dingtalkmac") || path.contains("/dingtalk.app/") {
             return .dingTalk
         }
-        if bid.hasPrefix("com.tencent.qq") || path.contains("/qq.app/") {
+        if (!bid.hasPrefix("com.tencent.qqmusic") && (bid == "com.tencent.qq" || bid.hasPrefix("com.tencent.qq.")))
+            || path.contains("/qq.app/") {
             return .qq
         }
         if bid.hasPrefix("com.tinyspeck.slackmacgap") || path.contains("/slack.app/") {
@@ -106,6 +107,7 @@ public final class MeetingDetector: @unchecked Sendable {
     private var onChange: (@Sendable (ActiveMeeting?) -> Void)?
     private var current: ActiveMeeting?
     private var missingSince: Date?
+    private var consecutiveFallbackPolls = 0
 
     /// Brief mute or reconnect should not immediately tear down the system audio tap.
     private let endGraceSeconds: TimeInterval = 6
@@ -136,6 +138,7 @@ public final class MeetingDetector: @unchecked Sendable {
         onChange = nil
         current = nil
         missingSince = nil
+        consecutiveFallbackPolls = 0
         lock.unlock()
         activeTimer?.cancel()
     }
@@ -149,8 +152,19 @@ public final class MeetingDetector: @unchecked Sendable {
         var next = previous
         if let detected {
             missingSince = nil
-            next = detected
+            if detected.app == .otherCall && previous == nil {
+                // Require 2 consecutive polls (~2–4s sustained mic + speaker IO) before starting a
+                // global system audio tap for an unknown process, so brief mic probes never glitch music.
+                consecutiveFallbackPolls += 1
+                if consecutiveFallbackPolls >= 2 {
+                    next = detected
+                }
+            } else {
+                consecutiveFallbackPolls = 0
+                next = detected
+            }
         } else if previous != nil {
+            consecutiveFallbackPolls = 0
             if let since = missingSince {
                 if now.timeIntervalSince(since) >= endGraceSeconds {
                     next = nil
@@ -159,6 +173,8 @@ public final class MeetingDetector: @unchecked Sendable {
             } else {
                 missingSince = now
             }
+        } else {
+            consecutiveFallbackPolls = 0
         }
         let changed = next != previous
         current = next
@@ -200,7 +216,8 @@ public final class MeetingDetector: @unchecked Sendable {
                 if activeApp == nil {
                     activeApp = app
                 }
-            } else if isProcessRunningOutput(obj) {
+            } else if !Self.isIgnoredSystemProcess(bundleID: bundleID, executablePath: path),
+                      isProcessRunningOutput(obj) {
                 fallbackCallObjects.append(obj)
             }
         }
@@ -219,6 +236,148 @@ public final class MeetingDetector: @unchecked Sendable {
     public static func currentProcessObjectID() -> AudioObjectID? {
         let myPID = getpid()
         return allAudioProcessObjects().first { processPID($0) == myPID }
+    }
+
+    /// Returns sorted CoreAudio process object IDs to exclude from system playback taps:
+    /// A-ear itself, music/video/podcast players, system/stock alert apps, and optionally
+    /// web browser processes when no browser is actively capturing microphone input.
+    public static func excludedSystemAudioProcessObjectIDs(excludeIdleBrowsers: Bool) -> [AudioObjectID] {
+        let objects = allAudioProcessObjects()
+        guard !objects.isEmpty else { return [] }
+        let myPID = getpid()
+
+        var excluded: Set<AudioObjectID> = []
+        var browserObjects: [AudioObjectID] = []
+        var anyBrowserRunningInput = false
+
+        for obj in objects {
+            let pid = processPID(obj)
+            if pid == myPID {
+                excluded.insert(obj)
+                continue
+            }
+            let bundleID = processBundleID(obj)
+            let path = pid > 0 ? executablePath(for: pid) : ""
+
+            if isExcludedMediaOrAlertProcess(bundleID: bundleID, executablePath: path) {
+                excluded.insert(obj)
+                continue
+            }
+            if excludeIdleBrowsers && isWebBrowserProcess(bundleID: bundleID, executablePath: path) {
+                browserObjects.append(obj)
+                if isProcessRunningInput(obj) {
+                    anyBrowserRunningInput = true
+                }
+            }
+        }
+
+        if excludeIdleBrowsers && !anyBrowserRunningInput {
+            excluded.formUnion(browserObjects)
+        }
+        return excluded.sorted()
+    }
+
+    /// Music players, dedicated video players, and system/stock alert processes that should never
+    /// bleed into the remote ("对方") track of a call or lecture recording.
+    public static func isExcludedMediaOrAlertProcess(bundleID: String, executablePath: String) -> Bool {
+        if MeetingApp.match(bundleID: bundleID, executablePath: executablePath) != nil {
+            return false
+        }
+        let bid = bundleID.lowercased()
+        let path = executablePath.lowercased()
+
+        let excludedPrefixes = [
+            // Music / podcast / radio apps
+            "com.netease.163music",
+            "com.tencent.qqmusic",
+            "com.apple.music",
+            "com.apple.podcasts",
+            "com.spotify.client",
+            "com.kugou.",
+            "com.kuwo.",
+            "com.roon.",
+            "com.foobar2000.",
+            "com.vox.",
+            "com.douban.fm",
+            "com.ximalaya.",
+            // Dedicated video / streaming entertainment players
+            "com.colliderli.iina",
+            "org.videolan.vlc",
+            "com.apple.tv",
+            "com.apple.quicktimeplayerx",
+            "tv.danmaku.bili",
+            "com.bilibili.",
+            "com.douyin.",
+            "com.iqiyi.",
+            "com.youku.",
+            "com.tencent.qlive",
+            "io.mpv",
+            "com.movist.",
+            "com.firecore.infuse",
+            // System beeps & stock-ticker alert apps
+            "systemsoundserverd",
+            "cn.futu.niuniu",
+            "com.tigerbrokers.",
+            "com.eastmoney.",
+            "com.ths.",
+        ]
+        if excludedPrefixes.contains(where: { bid == $0 || bid.hasPrefix($0) }) {
+            return true
+        }
+
+        let excludedPaths = [
+            "/neteasemusic.app/",
+            "/qqmusic.app/",
+            "/music.app/",
+            "/podcasts.app/",
+            "/spotify.app/",
+            "/iina.app/",
+            "/vlc.app/",
+            "/bilibili.app/",
+            "/quicktime player.app/",
+        ]
+        if excludedPaths.contains(where: { path.contains($0) }) {
+            return true
+        }
+        return path.hasSuffix("/systemsoundserverd")
+    }
+
+    /// Web browsers and their WebKit audio/GPU helpers. Excluded during native app calls when
+    /// no browser is actively capturing microphone input, so background videos do not bleed in.
+    public static func isWebBrowserProcess(bundleID: String, executablePath: String) -> Bool {
+        if MeetingApp.match(bundleID: bundleID, executablePath: executablePath) != nil {
+            return false
+        }
+        let bid = bundleID.lowercased()
+        let path = executablePath.lowercased()
+
+        let browserPrefixes = [
+            "com.google.chrome",
+            "com.apple.safari",
+            "com.apple.webkit.gpu",
+            "com.apple.webkit.webcontent",
+            "org.mozilla.firefox",
+            "org.mozilla.plugincontainer",
+            "com.microsoft.edgemac",
+            "company.thebrowser.browser",
+            "com.brave.browser",
+            "com.vivaldi.",
+            "com.operasoftware.",
+            "com.work.pc.doubao",
+        ]
+        if browserPrefixes.contains(where: { bid == $0 || bid.hasPrefix($0) }) {
+            return true
+        }
+
+        let browserPaths = [
+            "/google chrome.app/",
+            "/safari.app/",
+            "/firefox.app/",
+            "/microsoft edge.app/",
+            "/arc.app/",
+            "/brave browser.app/",
+        ]
+        return browserPaths.contains(where: { path.contains($0) })
     }
 
     static func allAudioProcessObjects() -> [AudioObjectID] {
@@ -285,6 +444,29 @@ public final class MeetingDetector: @unchecked Sendable {
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &running) == noErr else { return false }
         return running != 0
+    }
+
+    public static func isIgnoredSystemProcess(bundleID: String, executablePath: String) -> Bool {
+        let bid = bundleID.lowercased()
+        let path = executablePath.lowercased()
+        let ignoredPrefixes = [
+            "com.apple.corespeech",
+            "com.apple.assistantd",
+            "com.apple.sirincservice",
+            "com.apple.controlcenter",
+            "com.apple.audiomxd",
+            "com.apple.mediaremoted",
+            "com.apple.replayd",
+            "com.apple.universalaccessd",
+            "com.apple.cmio.",
+            "systemsoundserverd",
+        ]
+        if ignoredPrefixes.contains(where: { bid == $0 || bid.hasPrefix($0) }) {
+            return true
+        }
+        return path.hasSuffix("/systemsoundserverd")
+            || path.hasSuffix("/corespeechd")
+            || path.hasSuffix("/assistantd")
     }
 
     private static func executablePath(for pid: pid_t) -> String {

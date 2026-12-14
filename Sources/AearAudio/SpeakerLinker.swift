@@ -1,3 +1,4 @@
+import AVFoundation
 import AearCore
 import Foundation
 
@@ -8,6 +9,7 @@ public actor SpeakerLinker {
     public let store: Store
     public let service: VoiceprintService
     public var settings: SpeakerMatcher.Settings
+    private var stereoChunkCache: [Int64: Bool] = [:]
 
     public init(store: Store, service: VoiceprintService = VoiceprintService(), settings: SpeakerMatcher.Settings = .standard) {
         self.store = store
@@ -165,8 +167,25 @@ public actor SpeakerLinker {
     public func relink(day: String) throws -> [SpeakerChange] {
         let matcher = SpeakerMatcher(samples: try store.speakerSamples(), settings: settings)
         let names = Dictionary(uniqueKeysWithValues: try store.speakers().map { ($0.id, $0.name) })
+        let dayChunks = (try? store.chunks(onDay: day)) ?? []
+        var dualTrackChunkIDs: Set<Int64> = []
+        for chunk in dayChunks {
+            if chunk.deviceName.contains("系统") {
+                stereoChunkCache[chunk.id] = true
+                dualTrackChunkIDs.insert(chunk.id)
+            } else if let cached = stereoChunkCache[chunk.id] {
+                if cached { dualTrackChunkIDs.insert(chunk.id) }
+            } else if chunk.audioState == .kept {
+                let isStereo = ((try? AVAudioFile(forReading: chunk.fileURL))?.processingFormat.channelCount ?? 1) >= 2
+                stereoChunkCache[chunk.id] = isStereo
+                if isStereo { dualTrackChunkIDs.insert(chunk.id) }
+            }
+        }
         let changes = SpeakerPropagation.plan(
-            segments: try store.segments(onDay: day, includeMerged: true), voiceprints: try store.voiceprints(onDay: day), matcher: matcher
+            segments: try store.segments(onDay: day, includeMerged: true),
+            voiceprints: try store.voiceprints(onDay: day),
+            matcher: matcher,
+            dualTrackChunkIDs: dualTrackChunkIDs
         )
         try apply(changes, names: names)
         _ = try? store.reconcileOverlappingSegments(onDay: day)

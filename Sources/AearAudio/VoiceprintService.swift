@@ -138,17 +138,48 @@ public actor VoiceprintService {
 
     /// Voiceprints for the sentences of one chunk. The chunk is decoded once; each sentence's
     /// stretch is reduced to its speech (pauses removed by `VoiceActivity`) before embedding.
+    /// For dual-track stereo chunks, channel 0 (Left = "我") and channel 1 (Right = "对方")
+    /// are extracted independently so remote/local voices never contaminate each other.
     public func voiceprints(chunk: ChunkRecord, segments: [SegmentRecord]) async throws -> [Result] {
         try await prepare()
         guard let embedder else { return [] }
-        let samples = try Self.readMono16k(chunk.fileURL)
+        let channelCount = Int((try? AVAudioFile(forReading: chunk.fileURL))?.processingFormat.channelCount ?? 1)
         let rate = 16
-        // Speech spans of the whole chunk, so each sentence keeps only its voiced part.
-        let levels = Self.levels(samples, windowMS: VoiceActivity.standard.windowMS)
-        let speech = VoiceActivity.analyze(levels: levels).speech
+
+        var monoCache: (samples: [Float], speech: [SpeechSpan])?
+        var leftCache: (samples: [Float], speech: [SpeechSpan])?
+        var rightCache: (samples: [Float], speech: [SpeechSpan])?
+
+        func trackAudio(for segment: SegmentRecord) throws -> (samples: [Float], speech: [SpeechSpan]) {
+            if channelCount >= 2 {
+                let isLocal = segment.speakerID == "spk_self" || segment.speakerLabel == "我"
+                if isLocal {
+                    if let leftCache { return leftCache }
+                    let s = try Self.readChannel16k(chunk.fileURL, channelIndex: 0)
+                    let sp = VoiceActivity.analyze(levels: Self.levels(s, windowMS: VoiceActivity.standard.windowMS)).speech
+                    let entry = (s, sp)
+                    leftCache = entry
+                    return entry
+                } else {
+                    if let rightCache { return rightCache }
+                    let s = try Self.readChannel16k(chunk.fileURL, channelIndex: 1)
+                    let sp = VoiceActivity.analyze(levels: Self.levels(s, windowMS: VoiceActivity.standard.windowMS)).speech
+                    let entry = (s, sp)
+                    rightCache = entry
+                    return entry
+                }
+            }
+            if let monoCache { return monoCache }
+            let s = try Self.readChannel16k(chunk.fileURL, channelIndex: nil)
+            let sp = VoiceActivity.analyze(levels: Self.levels(s, windowMS: VoiceActivity.standard.windowMS)).speech
+            let entry = (s, sp)
+            monoCache = entry
+            return entry
+        }
 
         var results: [Result] = []
         for segment in segments {
+            let (samples, speech) = try trackAudio(for: segment)
             let startMS = max(0, segment.startMS - chunk.startMS)
             let endMS = min(Int64(samples.count / rate), max(startMS, segment.endMS - chunk.startMS))
             var voiced: [Float] = []
@@ -178,19 +209,40 @@ public actor VoiceprintService {
     }
 
     static func readMono16k(_ url: URL) throws -> [Float] {
+        try readChannel16k(url, channelIndex: nil)
+    }
+
+    public static func readChannel16k(_ url: URL, channelIndex: Int? = nil) throws -> [Float] {
         let file = try AVAudioFile(forReading: url)
         let target = AudioSettings.pcmFormat
         let source = file.processingFormat
         guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(file.length)) else { return [] }
         try file.read(into: input)
-        if source.sampleRate == target.sampleRate, source.channelCount == 1, source.commonFormat == .pcmFormatFloat32,
-           let channel = input.floatChannelData?[0] {
-            return Array(UnsafeBufferPointer(start: channel, count: Int(input.frameLength)))
+
+        let workingBuffer: AVAudioPCMBuffer
+        let workingFormat: AVAudioFormat
+        if source.channelCount >= 2, let idx = channelIndex, idx >= 0, idx < Int(source.channelCount),
+           let channelData = input.floatChannelData?[idx],
+           let monoSourceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: source.sampleRate, channels: 1, interleaved: false),
+           let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoSourceFormat, frameCapacity: input.frameLength),
+           let dst = monoBuffer.floatChannelData?[0] {
+            dst.update(from: channelData, count: Int(input.frameLength))
+            monoBuffer.frameLength = input.frameLength
+            workingBuffer = monoBuffer
+            workingFormat = monoSourceFormat
+        } else {
+            workingBuffer = input
+            workingFormat = source
         }
-        guard let converter = AVAudioConverter(from: source, to: target),
+
+        if workingFormat.sampleRate == target.sampleRate, workingFormat.channelCount == 1, workingFormat.commonFormat == .pcmFormatFloat32,
+           let channel = workingBuffer.floatChannelData?[0] {
+            return Array(UnsafeBufferPointer(start: channel, count: Int(workingBuffer.frameLength)))
+        }
+        guard let converter = AVAudioConverter(from: workingFormat, to: target),
               let output = AVAudioPCMBuffer(
                 pcmFormat: target,
-                frameCapacity: AVAudioFrameCount(Double(input.frameLength) * target.sampleRate / source.sampleRate) + 1024
+                frameCapacity: AVAudioFrameCount(Double(workingBuffer.frameLength) * target.sampleRate / workingFormat.sampleRate) + 1024
               ) else { return [] }
         var consumed = false
         var error: NSError?
@@ -198,7 +250,7 @@ public actor VoiceprintService {
             if consumed { status.pointee = .endOfStream; return nil }
             consumed = true
             status.pointee = .haveData
-            return input
+            return workingBuffer
         }
         if let error { throw error }
         guard let channel = output.floatChannelData?[0] else { return [] }

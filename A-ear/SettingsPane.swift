@@ -637,21 +637,21 @@ struct SettingsPane: View {
                                 .font(AearFont.meta)
                                 .foregroundStyle(.secondary)
                         }
+
+                        Divider().opacity(0.35)
+
+                        Toggle("锁屏且环境安静 2 分钟后自动暂停录音（解锁即恢复）", isOn: setting(\.pauseOnScreenLock))
+                            .font(AearFont.body)
+                            .toggleStyle(.switch)
+                        Text("离开工位锁屏后省电并避免空录；若锁屏时你仍在桌边当面交谈或正在通话中，不会中断录音。")
+                            .font(AearFont.meta)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
                 Divider().opacity(0.45)
 
-                HStack {
-                    Text("全局暂停 / 继续快捷键")
-                        .font(AearFont.body)
-                    Spacer()
-                    Text(controller.settings.hotkey?.label ?? HotkeyBinding.toggleRecording.label)
-                        .font(AearFont.mono)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
+                HotkeyRecorderRow(controller: controller)
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
@@ -740,7 +740,7 @@ struct SettingsPane: View {
                                             .font(AearFont.meta)
                                             .foregroundStyle(AearTheme.cerulean)
                                     } else {
-                                        Text("正在混录电脑系统声音（已排除 A-ear 自身回放）")
+                                        Text("正在混录电脑系统声音（已自动排除音乐/视频播放器与系统提示音）")
                                             .font(AearFont.meta)
                                             .foregroundStyle(AearTheme.cerulean)
                                     }
@@ -753,6 +753,28 @@ struct SettingsPane: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                            }
+
+                            if controller.settings.systemAudioMode == .always {
+                                HStack(alignment: .center, spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.orange)
+                                    Text("「始终开启」会把网页视频等电脑外放也持续录进「对方」声道；日常办公推荐用「通话/开会时自动开启」，闭麦听课/看直播可在菜单栏点「电脑声」。")
+                                        .font(AearFont.meta)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 4)
+                                    Button("切回仅通话开启") {
+                                        controller.setSystemAudioMode(.autoInMeeting)
+                                    }
+                                    .font(AearFont.metaMedium)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                .padding(10)
+                                .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.orange.opacity(0.28), lineWidth: 1))
                             }
 
                             HStack(spacing: 8) {
@@ -1630,6 +1652,90 @@ struct SettingsPane: View {
             get: { controller.settings.retention.days ?? 1 },
             set: { days in controller.updateSettings { $0.retention = RetentionPolicy(days: days) } }
         )
+    }
+}
+
+private struct HotkeyRecorderRow: View {
+    @ObservedObject var controller: RecorderController
+    @State private var isRecording = false
+    @State private var monitor: Any?
+
+    private var currentBinding: HotkeyBinding {
+        controller.settings.hotkey ?? .toggleRecording
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("全局暂停 / 继续快捷键")
+                    .font(AearFont.body)
+                if isRecording {
+                    Text("请按下新组合键（含 ⌘/⌥/⌃ 或 F1–F12），按 Esc 取消")
+                        .font(AearFont.meta)
+                        .foregroundStyle(AearTheme.cerulean)
+                }
+            }
+            Spacer()
+            if controller.settings.hotkey != nil && controller.settings.hotkey != .toggleRecording && !isRecording {
+                Button("恢复默认") {
+                    controller.updateSettings { $0.hotkey = nil }
+                }
+                .font(AearFont.meta)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            Button {
+                if isRecording {
+                    stopRecording()
+                } else {
+                    startRecording()
+                }
+            } label: {
+                Text(isRecording ? "等待按键…" : currentBinding.label)
+                    .font(AearFont.mono)
+                    .foregroundStyle(isRecording ? Color.white : Color.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        isRecording ? AnyShapeStyle(AearTheme.cerulean) : AnyShapeStyle(Color.primary.opacity(0.055)),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(isRecording ? AearTheme.cerulean : AearTheme.glassBorder, lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("点击后按下新快捷键即可修改")
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private func startRecording() {
+        stopRecording()
+        isRecording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { // Esc cancels
+                stopRecording()
+                return nil
+            }
+            if let binding = HotkeyBinding.from(keyCode: event.keyCode, modifierFlags: event.modifierFlags) {
+                controller.updateSettings { $0.hotkey = binding }
+                stopRecording()
+                return nil
+            }
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        isRecording = false
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
     }
 }
 

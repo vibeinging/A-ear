@@ -41,4 +41,31 @@ final class AppSettingsTests: XCTestCase {
         let data = try JSONEncoder().encode(updated)
         XCTAssertEqual(decode(String(decoding: data, as: UTF8.self))?.recordingMode, .meetingsOnly)
     }
+
+    func testPauseOnScreenLockRoundTripAndLegacyDefault() throws {
+        let defaults = AppSettings()
+        XCTAssertFalse(defaults.pauseOnScreenLock)
+
+        let legacy = decode(#"{"startAtLogin":true}"#)
+        XCTAssertEqual(legacy?.pauseOnScreenLock, false)
+
+        var updated = AppSettings()
+        updated.pauseOnScreenLock = true
+        let data = try JSONEncoder().encode(updated)
+        XCTAssertEqual(decode(String(decoding: data, as: UTF8.self))?.pauseOnScreenLock, true)
+    }
+
+    func testMobileSyncDefaultsToOffForMacFirstSetup() throws {
+        let defaults = AppSettings()
+        XCTAssertFalse(defaults.lanSyncEnabled)
+        XCTAssertFalse(defaults.iCloudInboxEnabled)
+
+        var enabled = AppSettings()
+        enabled.lanSyncEnabled = true
+        enabled.iCloudInboxEnabled = true
+        let data = try JSONEncoder().encode(enabled)
+        let decoded = decode(String(decoding: data, as: UTF8.self))
+        XCTAssertEqual(decoded?.lanSyncEnabled, true)
+        XCTAssertEqual(decoded?.iCloudInboxEnabled, true)
+    }
 }

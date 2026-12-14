@@ -243,9 +243,35 @@ public final class LiveTranscriber: @unchecked Sendable {
         private var startedAt: Date?
         private var needsRotate = true
         private var preferOnDevice: Bool
+        private var suspendedByBatch = false
 
         init(preferOnDevice: Bool) {
             self.preferOnDevice = preferOnDevice
+        }
+
+        func isSuspended() -> Bool {
+            lock.withLock { suspendedByBatch }
+        }
+
+        func setSuspended(_ suspended: Bool) {
+            let toTearDown: (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) = lock.withLock {
+                suspendedByBatch = suspended
+                if suspended {
+                    let r = request
+                    let k = task
+                    request = nil
+                    task = nil
+                    startedAt = nil
+                    token = UUID()
+                    needsRotate = true
+                    return (r, k)
+                } else {
+                    needsRotate = true
+                    return (nil, nil)
+                }
+            }
+            toTearDown.0?.endAudio()
+            toTearDown.1?.cancel()
         }
 
         func tearDown() {
@@ -313,7 +339,16 @@ public final class LiveTranscriber: @unchecked Sendable {
         }
 
         let state = SFSpeechLiveState(preferOnDevice: recognizer.supportsOnDeviceRecognition)
-        defer { state.tearDown() }
+        let initiallySuspended = await SFSpeechRecognitionGate.shared.registerLiveSession(id: id) { suspended in
+            state.setSuspended(suspended)
+        }
+        if initiallySuspended {
+            state.setSuspended(true)
+        }
+        defer {
+            state.tearDown()
+            Task { await SFSpeechRecognitionGate.shared.unregisterLiveSession(id: id) }
+        }
 
         let startFreshSubRequest: () -> SFSpeechAudioBufferRecognitionRequest = { [weak self] in
             state.tearDown()
@@ -353,6 +388,7 @@ public final class LiveTranscriber: @unchecked Sendable {
         await withTaskCancellationHandler {
             for await buffer in pcmStream {
                 guard !Task.isCancelled else { break }
+                if state.isSuspended() { continue }
                 let requestToUse = state.currentRequestIfValid() ?? startFreshSubRequest()
                 requestToUse.append(buffer)
             }

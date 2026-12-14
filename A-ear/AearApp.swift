@@ -1,3 +1,4 @@
+import AearAudio
 import AearCore
 import SwiftUI
 
@@ -7,6 +8,9 @@ enum AearApp {
     static let onboardingWindowID = "onboarding"
 
     static func main() {
+        if CommandLine.arguments.contains("--transcribe-worker") {
+            SpeechEngine.runWorkerCLIAndExit(arguments: CommandLine.arguments)
+        }
         if #available(macOS 15.0, *) {
             AearModernApp.main()
         } else {

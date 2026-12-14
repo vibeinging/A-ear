@@ -304,22 +304,15 @@ public final class EngineCaptureSource: CaptureSource, @unchecked Sendable {
 
     /// Picks the best input device:
     /// 1. Explicitly selected UID (if connected)
-    /// 2. System default input if it is a real physical mic
-    /// 3. First available physical mic (skips broken virtual drivers like WeMeet/TRTC)
-    /// 4. Only falls back to a virtual device if the user explicitly chose it or no physical mic exists.
+    /// 2. Best automatic physical mic (prefers wired/USB/built-in mic over Bluetooth HFP headset
+    ///    so connecting Bluetooth headphones for music never degrades A2DP playback)
     private static func resolveDevice(preferredUID: String?) -> InputDevice? {
         let all = AudioDevices.inputs()
         guard !all.isEmpty else { return nil }
         if let uid = preferredUID, let exact = all.first(where: { $0.uid == uid }) {
             return exact
         }
-        if let sysDefault = all.first(where: { $0.isDefault && !$0.isVirtual }) {
-            return sysDefault
-        }
-        if let firstPhysical = all.first(where: { !$0.isVirtual }) {
-            return firstPhysical
-        }
-        return all.first(where: { $0.isDefault }) ?? all.first
+        return AudioDevices.preferredAutomaticInput(from: all)
     }
 
     private static func nominalSampleRate(of deviceID: AudioDeviceID) -> Double? {

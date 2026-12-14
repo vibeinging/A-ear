@@ -205,4 +205,29 @@ final class TranscriptionQueueTests: AearTestCase {
 
         XCTAssertEqual(transcriber.calls, ["143000.caf", "150000.caf"])
     }
+
+    func testFailedChunksDoNotCauseSpinLoopInUntranscribedCountOrRunReturnValue() async throws {
+        try insert("143000")
+        try insert("143500")
+        try insert("150000")
+        let queue = await makeQueue([
+            "143000.caf": .failure(FakeTranscriber.Refused()),
+            "143500.caf": .failure(FakeTranscriber.Refused()),
+        ])
+
+        let hitLimitFirst = await queue.run()
+        XCTAssertTrue(hitLimitFirst, "two consecutive failures must signal hitFailureLimit")
+        let untranscribedAfterFirst = await queue.untranscribedCount()
+        let pendingAfterFirst = await queue.pendingCount()
+        XCTAssertEqual(untranscribedAfterFirst, 1, "only the third untouched chunk remains untranscribed")
+        XCTAssertEqual(pendingAfterFirst, 3, "pendingCount still includes failed + untouched")
+
+        // When only failed chunks remain, untranscribedCount must be 0 so UI kick() never spins.
+        let hitLimitSecond = await queue.run()
+        XCTAssertFalse(hitLimitSecond)
+        let untranscribedAfterSecond = await queue.untranscribedCount()
+        let pendingAfterSecond = await queue.pendingCount()
+        XCTAssertEqual(untranscribedAfterSecond, 0)
+        XCTAssertEqual(pendingAfterSecond, 2)
+    }
 }

@@ -235,4 +235,34 @@ final class ConversationGrouperTests: AearTestCase {
             )
         )
     }
+
+    func testDualTrackMeetingStaysUnifiedAcrossSoloSpeakerChunk() {
+        // Chunk 10: "我" + "对方"; Chunk 11: solo "我" presenting for 5 minutes (no "对方" segments);
+        // Chunk 12: "我" + "对方". Must remain ONE unified conversation, not split into 3.
+        let segs = [
+            SegmentRecord(id: 1, chunkID: 10, startMS: ms(hour: 14, minute: 0), endMS: ms(hour: 14, minute: 0) + 4_000, day: "2026-12-14", text: "我来共享屏幕讲下架构", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto, speakerScore: nil),
+            SegmentRecord(id: 2, chunkID: 10, startMS: ms(hour: 14, minute: 0) + 8_000, endMS: ms(hour: 14, minute: 0) + 12_000, day: "2026-12-14", text: "好，你讲吧", speakerLabel: "对方"),
+            SegmentRecord(id: 3, chunkID: 11, startMS: ms(hour: 14, minute: 1), endMS: ms(hour: 14, minute: 1) + 5_000, day: "2026-12-14", text: "第一部分是采集层设计", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto, speakerScore: nil),
+            SegmentRecord(id: 4, chunkID: 11, startMS: ms(hour: 14, minute: 2), endMS: ms(hour: 14, minute: 2) + 5_000, day: "2026-12-14", text: "第二部分是存储和索引", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto, speakerScore: nil),
+            SegmentRecord(id: 5, chunkID: 12, startMS: ms(hour: 14, minute: 3), endMS: ms(hour: 14, minute: 3) + 4_000, day: "2026-12-14", text: "这部分很清楚", speakerLabel: "对方"),
+        ]
+
+        // Even without chunk metadata (historical recordings), unscored stereo self-segments keep chunk 11 unified.
+        let inferredOnly = ConversationGrouper.group(segs)
+        XCTAssertEqual(inferredOnly.count, 1)
+        XCTAssertEqual(inferredOnly[0].segments.count, 5)
+
+        // With explicit "+ 系统音频" device metadata, even a single-segment solo chunk stays unified.
+        let singleSoloSegs = [segs[0], segs[1], segs[2], segs[4]]
+        let chunks = [
+            ChunkRecord(id: 10, startMS: ms(hour: 14, minute: 0), durationMS: 60_000, day: "2026-12-14", filePath: "/tmp/c10.caf", byteCount: 100, deviceName: "MN108 + 系统音频"),
+            ChunkRecord(id: 11, startMS: ms(hour: 14, minute: 1), durationMS: 60_000, day: "2026-12-14", filePath: "/tmp/c11.caf", byteCount: 100, deviceName: "MN108 + 系统音频"),
+            ChunkRecord(id: 12, startMS: ms(hour: 14, minute: 3), durationMS: 60_000, day: "2026-12-14", filePath: "/tmp/c12.caf", byteCount: 100, deviceName: "MN108 + 系统音频"),
+        ]
+        let callIDs = ConversationGrouper.inferCallChunkIDs(segments: singleSoloSegs, chunks: chunks)
+        XCTAssertEqual(callIDs, Set([10, 11, 12]))
+        let unified = ConversationGrouper.group(singleSoloSegs, callChunkIDs: callIDs)
+        XCTAssertEqual(unified.count, 1)
+        XCTAssertEqual(unified[0].segments.count, 4)
+    }
 }

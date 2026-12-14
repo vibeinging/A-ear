@@ -53,6 +53,23 @@ public final class Housekeeper {
         return try discard(chunks.filter { $0.audioState == .kept })
     }
 
+    /// Trims excess diagnostic event logs and ancient expired 0-segment empty chunk rows.
+    @discardableResult
+    public func pruneMetadata(
+        today: String? = nil,
+        maxEvents: Int = 2_000,
+        emptyChunkRetentionDays: Int = 90
+    ) throws -> (eventsDeleted: Int, emptyChunksDeleted: Int) {
+        let todayKey = today ?? DayTime.dayKey(for: clock.now())
+        let cutoffDay: String
+        if let ordinal = DayTime.dayOrdinal(todayKey), emptyChunkRetentionDays > 0 {
+            cutoffDay = DayTime.day(fromOrdinal: ordinal - emptyChunkRetentionDays)
+        } else {
+            cutoffDay = ""
+        }
+        return try store.pruneHistoricalMetadata(maxEvents: maxEvents, emptyChunksBeforeDay: cutoffDay)
+    }
+
     private func discard(_ chunks: [ChunkRecord]) throws -> Cleanup {
         var cleanup = Cleanup()
         try store.transaction {

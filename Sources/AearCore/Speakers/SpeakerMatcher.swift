@@ -156,18 +156,33 @@ public enum SpeakerPropagation {
     public static let neighbourGapMS: Int64 = 3_000
 
     public static func plan(
-        segments: [SegmentRecord], voiceprints: [Int64: [Float]], matcher: SpeakerMatcher
+        segments: [SegmentRecord],
+        voiceprints: [Int64: [Float]],
+        matcher: SpeakerMatcher,
+        dualTrackChunkIDs: Set<Int64> = []
     ) -> [SpeakerChange] {
         let ordered = segments.sorted { ($0.startMS, $0.id) < ($1.startMS, $1.id) }
         var target: [Int64: (String?, LabelSource?, Double?)] = [:]
+        let inferredDualChunks = dualTrackChunkIDs.union(
+            segments.filter { $0.speakerLabel == "对方" }.map(\.chunkID)
+        )
         // Dual-track remote channel segments carry speakerLabel == "对方" without a speakerID;
         // preserve that attribution unless a non-self known contact positively matches.
         func isRemoteTrack(_ segment: SegmentRecord) -> Bool {
             segment.speakerLabel == "对方" && segment.speakerID == nil
         }
+        // Dual-track local mic channel segments carry speakerID == "spk_self", speakerLabel == "我",
+        // speakerSource == .auto without a matcher score; preserve that physical channel attribution.
+        func isLocalDualTrack(_ segment: SegmentRecord) -> Bool {
+            guard segment.speakerID == "spk_self",
+                  segment.speakerLabel == "我",
+                  segment.speakerSource == .auto else { return false }
+            if inferredDualChunks.contains(segment.chunkID) { return true }
+            return segment.speakerScore == nil && voiceprints[segment.id] != nil
+        }
 
         // First pass: what each voice says.
-        for segment in ordered where !segment.isManuallyLabelled {
+        for segment in ordered where !segment.isManuallyLabelled && !isLocalDualTrack(segment) {
             guard let vector = voiceprints[segment.id] else { continue }
             switch matcher.decide(vector, segmentID: segment.id) {
             case .auto(let id, let score):
@@ -185,11 +200,12 @@ public enum SpeakerPropagation {
         // Second pass: short sentences between two sentences of the same speaker.
         func speaker(of segment: SegmentRecord) -> String? {
             if segment.isManuallyLabelled { return segment.speakerID }
+            if isLocalDualTrack(segment) { return "spk_self" }
             guard let (id, source, _) = target[segment.id], source == .auto else { return nil }
             return id
         }
         for (index, segment) in ordered.enumerated()
-            where !segment.isManuallyLabelled && !isRemoteTrack(segment) && voiceprints[segment.id] == nil {
+            where !segment.isManuallyLabelled && !isRemoteTrack(segment) && !isLocalDualTrack(segment) && voiceprints[segment.id] == nil {
             guard index > 0, index + 1 < ordered.count else { target[segment.id] = (nil, nil, nil); continue }
             let before = ordered[index - 1], after = ordered[index + 1]
             if segment.startMS - before.endMS <= neighbourGapMS, after.startMS - segment.endMS <= neighbourGapMS,
@@ -202,7 +218,7 @@ public enum SpeakerPropagation {
 
         var changes: [SpeakerChange] = []
         for segment in ordered where !segment.isManuallyLabelled {
-            if isRemoteTrack(segment) && target[segment.id] == nil { continue }
+            if (isRemoteTrack(segment) || isLocalDualTrack(segment)) && target[segment.id] == nil { continue }
             let (id, source, score) = target[segment.id] ?? (nil, nil, nil)
             let unchanged = segment.speakerID == id && segment.speakerSource == source
                 && abs((segment.speakerScore ?? -1) - (score ?? -1)) < 0.005

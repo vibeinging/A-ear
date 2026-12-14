@@ -37,6 +37,30 @@ public struct FileTranscription: Codable, Sendable, Equatable {
     public var details: [String]
 
     public var hasSpeech: Bool { !segments.isEmpty }
+
+    public init(
+        engine: SpeechEngineKind,
+        localeIdentifier: String,
+        durationMS: Int64,
+        elapsedMS: Int64,
+        segments: [TranscribedSegment],
+        pauses: [PauseSpan],
+        speech: [SpeechSpan] = [],
+        skippedRecognition: Bool = false,
+        droppedSegments: Int = 0,
+        details: [String] = []
+    ) {
+        self.engine = engine
+        self.localeIdentifier = localeIdentifier
+        self.durationMS = durationMS
+        self.elapsedMS = elapsedMS
+        self.segments = segments
+        self.pauses = pauses
+        self.speech = speech
+        self.skippedRecognition = skippedRecognition
+        self.droppedSegments = droppedSegments
+        self.details = details
+    }
 }
 
 public enum SpeechEngineError: Error, LocalizedError, Equatable {
@@ -75,6 +99,72 @@ public struct SpeechStatus: Codable, Sendable, Equatable {
     public var speechTranscriberFormats: [String]
     public var dictationTranscriberFormats: [String]
     public var reservedLocales: [String]
+}
+
+/// Coordinates `SFSpeechRecognizer` usage within the process so offline chunk transcription
+/// (`SFSpeechURLRecognitionRequest`) and streaming live captions (`SFSpeechAudioBufferRecognitionRequest`)
+/// never contend for the single active task allowed by `localspeechrecognition`.
+public actor SFSpeechRecognitionGate {
+    public static let shared = SFSpeechRecognitionGate()
+
+    private var activeBatchRuns = 0
+    private var liveSessions: [UUID: @Sendable (_ suspended: Bool) -> Void] = [:]
+
+    public var isBatchRunning: Bool { activeBatchRuns > 0 }
+
+    public func registerLiveSession(id: UUID, onSuspendChanged: @escaping @Sendable (_ suspended: Bool) -> Void) -> Bool {
+        liveSessions[id] = onSuspendChanged
+        return activeBatchRuns > 0
+    }
+
+    public func unregisterLiveSession(id: UUID) {
+        liveSessions.removeValue(forKey: id)
+    }
+
+    public func beginBatch() async {
+        let wasIdle = (activeBatchRuns == 0)
+        activeBatchRuns += 1
+        if wasIdle && !liveSessions.isEmpty {
+            for hook in liveSessions.values { hook(true) }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+        }
+    }
+
+    public func endBatch() {
+        activeBatchRuns = max(0, activeBatchRuns - 1)
+        if activeBatchRuns == 0 && !liveSessions.isEmpty {
+            for hook in liveSessions.values { hook(false) }
+        }
+    }
+
+    public func withBatchPriority<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+        await beginBatch()
+        do {
+            let result = try await operation()
+            endBatch()
+            return result
+        } catch {
+            endBatch()
+            throw error
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private actor ModernAssetHealer {
+    static let shared = ModernAssetHealer()
+
+    private var lastAttemptByLocale: [String: Date] = [:]
+    private let cooldownSeconds: TimeInterval = 600
+
+    func healIfDue(locale: Locale) async {
+        let now = Date()
+        if let last = lastAttemptByLocale[locale.identifier], now.timeIntervalSince(last) < cooldownSeconds {
+            return
+        }
+        lastAttemptByLocale[locale.identifier] = now
+        try? await SpeechEngine.installAssets(for: locale)
+    }
 }
 
 /// Transcribes finished chunk files with the system speech models. One call = one fresh
@@ -206,6 +296,9 @@ public struct SpeechEngine: Sendable {
             }
             if !modules.isEmpty {
                 _ = try? await AssetInventory.reserve(locale: locale)
+                if let equivalent = await SpeechTranscriber.supportedLocale(equivalentTo: locale), equivalent != locale {
+                    _ = try? await AssetInventory.reserve(locale: equivalent)
+                }
                 if let request = try await AssetInventory.assetInstallationRequest(supporting: modules) {
                     let observation = request.progress.observe(\.fractionCompleted, options: [.new]) { p, _ in
                         progress?(p.fractionCompleted)
@@ -405,7 +498,7 @@ public struct SpeechEngine: Sendable {
 
         if #available(macOS 26.0, *) {
             do {
-                let (engine, module) = try await resolvedModule()
+                let (engine, module) = try await resolvedModuleWithAutoHeal()
                 let compatible = await module.availableCompatibleAudioFormats
                 // Only the diagnosis mode converts; normal operation feeds the file directly.
                 let convert = inputMode == .convertedBuffers
@@ -418,6 +511,12 @@ public struct SpeechEngine: Sendable {
                 transcription.elapsedMS = Int64(Date().timeIntervalSince(startedAt) * 1000)
                 return transcription
             } catch {
+                // If Apple's in-process SpeechFramework XPC singleton became stale after sleep
+                // (e.g. NSCocoaErrorDomain Code=4099), retry once in a fresh short-lived worker
+                // process before degrading to SFSpeechRecognizer.
+                if let recovered = try? await transcribeViaWorkerSubprocess(fileURL: fileURL) {
+                    return recovered
+                }
                 // On Intel Macs or systems without AssetInventory models installed, fall back automatically
                 // to SFSpeechRecognizer when the caller did not pin a modern engine.
                 if kind == nil, Self.makeSFSpeechRecognizer(for: locale) != nil {
@@ -480,41 +579,67 @@ public struct SpeechEngine: Sendable {
 
         var candidates: [SpeechGate.Candidate] = []
         var seen: Set<TranscribedSegment> = []
+        var windowsAttempted = 0
+        var noSpeechErrorWindows = 0
 
-        for window in windows {
-            let directFile = windows.count == 1 && window.startMS == 0 && window.endMS >= durationMS - 500 && durationMS <= 48_000
-            let targetURL: URL
-            var tempURL: URL?
-            if directFile {
-                targetURL = fileURL
-            } else {
-                guard let sliced = try Self.writeSlice(from: audioFile, startMS: window.startMS, endMS: window.endMS) else {
+        await SFSpeechRecognitionGate.shared.beginBatch()
+        do {
+            for window in windows {
+                let directFile = windows.count == 1 && window.startMS == 0 && window.endMS >= durationMS - 500 && durationMS <= 48_000
+                let targetURL: URL
+                var tempURL: URL?
+                if directFile {
+                    targetURL = fileURL
+                } else {
+                    guard let sliced = try Self.writeSlice(from: audioFile, startMS: window.startMS, endMS: window.endMS) else {
+                        continue
+                    }
+                    targetURL = sliced
+                    tempURL = sliced
+                }
+                defer {
+                    if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
+                }
+
+                windowsAttempted += 1
+                let offsetMS: Int64 = directFile ? 0 : window.startMS
+                let sliceResult = try await recognizeSFSpeechSlice(
+                    recognizer: recognizer,
+                    url: targetURL,
+                    offsetMS: offsetMS,
+                    details: &details
+                )
+                if sliceResult.pieces.isEmpty {
+                    if sliceResult.hitNoSpeechError {
+                        noSpeechErrorWindows += 1
+                    }
                     continue
                 }
-                targetURL = sliced
-                tempURL = sliced
-            }
-            defer {
-                if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
-            }
 
-            let offsetMS: Int64 = directFile ? 0 : window.startMS
-            let sliceResult = try await recognizeSFSpeechSlice(
-                recognizer: recognizer,
-                url: targetURL,
-                offsetMS: offsetMS,
-                details: &details
-            )
-            guard !sliceResult.pieces.isEmpty else { continue }
-
-            let windowEndMS = max(window.endMS, sliceResult.pieces.last?.endMS ?? window.endMS)
-            let inside = activity.pauses.filter { $0.endMS > window.startMS && $0.startMS < windowEndMS }
-            for segment in TranscriptText.sentences(from: sliceResult.pieces, endMS: windowEndMS, pauses: inside) {
-                guard seen.insert(segment).inserted else { continue }
-                let own = sliceResult.confidences.filter { $0.startMS >= segment.startMS && $0.startMS < segment.endMS }.map(\.value)
-                let mean = own.isEmpty ? nil : own.reduce(0, +) / Double(own.count)
-                candidates.append(SpeechGate.Candidate(segment: segment, confidence: mean))
+                let windowEndMS = max(window.endMS, sliceResult.pieces.last?.endMS ?? window.endMS)
+                let inside = activity.pauses.filter { $0.endMS > window.startMS && $0.startMS < windowEndMS }
+                for segment in TranscriptText.sentences(from: sliceResult.pieces, endMS: windowEndMS, pauses: inside) {
+                    guard seen.insert(segment).inserted else { continue }
+                    let own = sliceResult.confidences.filter { $0.startMS >= segment.startMS && $0.startMS < segment.endMS }.map(\.value)
+                    let mean = own.isEmpty ? nil : own.reduce(0, +) / Double(own.count)
+                    candidates.append(SpeechGate.Candidate(segment: segment, confidence: mean))
+                }
             }
+            await SFSpeechRecognitionGate.shared.endBatch()
+        } catch {
+            await SFSpeechRecognitionGate.shared.endBatch()
+            if let recovered = try? await transcribeViaWorkerSubprocess(fileURL: fileURL) {
+                return recovered
+            }
+            throw error
+        }
+
+        let totalSpeechMS = baseSpeech.reduce(Int64(0)) { $0 + $1.durationMS }
+        if candidates.isEmpty && windowsAttempted > 0 && noSpeechErrorWindows == windowsAttempted && totalSpeechMS >= 8_000 {
+            if let recovered = try? await transcribeViaWorkerSubprocess(fileURL: fileURL) {
+                return recovered
+            }
+            throw SpeechEngineError.analysisFailed("系统语音识别服务繁忙（1110），稍后将自动重试")
         }
 
         var segments: [TranscribedSegment] = []
@@ -550,6 +675,7 @@ public struct SpeechEngine: Sendable {
     private struct SFSpeechSliceResult {
         var pieces: [TimedPiece]
         var confidences: [(startMS: Int64, value: Double)]
+        var hitNoSpeechError: Bool = false
     }
 
     private func recognizeSFSpeechSlice(
@@ -568,7 +694,7 @@ public struct SpeechEngine: Sendable {
             )
         } catch {
             if Self.isSFSpeechNoSpeechError(error) {
-                return SFSpeechSliceResult(pieces: [], confidences: [])
+                return SFSpeechSliceResult(pieces: [], confidences: [], hitNoSpeechError: true)
             }
             if preferOnDevice {
                 if verbose {
@@ -583,7 +709,7 @@ public struct SpeechEngine: Sendable {
                     )
                 } catch {
                     if Self.isSFSpeechNoSpeechError(error) {
-                        return SFSpeechSliceResult(pieces: [], confidences: [])
+                        return SFSpeechSliceResult(pieces: [], confidences: [], hitNoSpeechError: true)
                     }
                     throw SpeechEngineError.analysisFailed(error.localizedDescription)
                 }
@@ -806,6 +932,129 @@ public struct SpeechEngine: Sendable {
         return sliceURL
     }
 
+    // MARK: - Subprocess Speech Worker (Resets Stale XPC Connections After Sleep)
+
+    public static let workerOutputPrefix = "AEAR_WORKER_JSON:"
+
+    /// Extracts the framed `FileTranscription` JSON payload from worker stdout (ignoring any
+    /// diagnostic lines written by CoreML / FluidAudio ahead of it).
+    public static func parseWorkerOutput(_ data: Data) throws -> FileTranscription {
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = text.split(whereSeparator: \.isNewline).reversed()
+        for line in lines {
+            if line.hasPrefix(workerOutputPrefix) {
+                let jsonStr = String(line.dropFirst(workerOutputPrefix.count))
+                if let jsonData = jsonStr.data(using: .utf8) {
+                    return try JSONDecoder().decode(FileTranscription.self, from: jsonData)
+                }
+            }
+        }
+        throw SpeechEngineError.analysisFailed("转写子进程未返回有效结果")
+    }
+
+    /// Headless entrypoint invoked by `AearApp.main()` when launched with `--transcribe-worker`.
+    /// Runs without AppKit/UI so it gets a brand-new `localspeechrecognition` XPC connection and exits.
+    public static func runWorkerCLIAndExit(arguments: [String]) -> Never {
+        guard let flagIdx = arguments.firstIndex(of: "--transcribe-worker"),
+              flagIdx + 1 < arguments.count else {
+            FileHandle.standardError.write(Data("missing file path for --transcribe-worker\n".utf8))
+            Darwin.exit(2)
+        }
+        let filePath = arguments[flagIdx + 1]
+        var localeID = "zh-CN"
+        if let locIdx = arguments.firstIndex(of: "--locale"), locIdx + 1 < arguments.count {
+            localeID = arguments[locIdx + 1]
+        }
+        Task.detached(priority: .utility) {
+            do {
+                let engine = SpeechEngine(locale: Locale(identifier: localeID))
+                let result = try await engine.transcribe(fileURL: URL(fileURLWithPath: filePath))
+                let data = try JSONEncoder().encode(result)
+                FileHandle.standardOutput.write(Data("\n\(workerOutputPrefix)".utf8))
+                FileHandle.standardOutput.write(data)
+                FileHandle.standardOutput.write(Data("\n".utf8))
+                Darwin.exit(0)
+            } catch {
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                FileHandle.standardError.write(Data("\(msg)\n".utf8))
+                Darwin.exit(1)
+            }
+        }
+        dispatchMain()
+    }
+
+    private func transcribeViaWorkerSubprocess(fileURL: URL) async throws -> FileTranscription? {
+        if ProcessInfo.processInfo.environment["AEAR_SUBPROCESS_WORKER"] == "1" {
+            return nil
+        }
+        guard let execURL = Bundle.main.executableURL,
+              (Bundle.main.bundleIdentifier == "com.four.aear" || execURL.lastPathComponent == "A-ear"),
+              FileManager.default.isExecutableFile(atPath: execURL.path) else {
+            return nil
+        }
+
+        let proc = Process()
+        proc.executableURL = execURL
+        proc.arguments = ["--transcribe-worker", fileURL.path, "--locale", locale.identifier]
+        var env = ProcessInfo.processInfo.environment
+        env["AEAR_SUBPROCESS_WORKER"] = "1"
+        proc.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let outDataBox = WorkerDataBox()
+        let errDataBox = WorkerDataBox()
+        let readGroup = DispatchGroup()
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outDataBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errDataBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+
+        let workerTimeout = min(max(timeoutSeconds, 30), 300)
+        return try await withCheckedThrowingContinuation { continuation in
+            let state = WorkerFinishBox(continuation: continuation)
+
+            proc.terminationHandler = { finishedProc in
+                readGroup.wait()
+                if finishedProc.terminationStatus == 0 {
+                    do {
+                        let parsed = try Self.parseWorkerOutput(outDataBox.get())
+                        state.finish(.success(parsed))
+                    } catch {
+                        state.finish(.failure(error))
+                    }
+                } else {
+                    let errStr = String(decoding: errDataBox.get(), as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    state.finish(.failure(SpeechEngineError.analysisFailed(
+                        errStr.isEmpty ? "转写子进程退出（\(finishedProc.terminationStatus)）" : errStr
+                    )))
+                }
+            }
+
+            do {
+                try proc.run()
+            } catch {
+                state.finish(.success(nil))
+                return
+            }
+
+            state.installTimeout(seconds: workerTimeout) {
+                if proc.isRunning { proc.terminate() }
+            }
+        }
+    }
+
     /// System speech-recognition permission; `request` triggers the system prompt when undetermined.
     public static func authorization(request: Bool) async -> String {
         if request {
@@ -876,6 +1125,18 @@ public struct SpeechEngine: Sendable {
             return try await analyze(dictation, detector: detector, audioFile: audioFile, convert: convert, target: target)
         default:
             throw SpeechEngineError.transcriberUnavailable
+        }
+    }
+
+    /// The first module that supports the locale and has its model installed, attempting
+    /// one rate-limited reinstall if macOS evicted the asset overnight.
+    @available(macOS 26.0, *)
+    private func resolvedModuleWithAutoHeal() async throws -> (SpeechEngineKind, any SpeechModule) {
+        do {
+            return try await resolvedModule()
+        } catch SpeechEngineError.assetsNotInstalled {
+            await ModernAssetHealer.shared.healIfDue(locale: locale)
+            return try await resolvedModule()
         }
     }
 
@@ -1221,6 +1482,62 @@ protocol PhraseResult: SpeechModuleResult {
 extension SpeechTranscriber.Result: PhraseResult {}
 @available(macOS 26.0, *)
 extension DictationTranscriber.Result: PhraseResult {}
+
+private final class WorkerDataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+
+    func set(_ data: Data) {
+        lock.lock()
+        storage = data
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
+private final class WorkerFinishBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private var timeoutTask: Task<Void, Never>?
+    private let continuation: CheckedContinuation<FileTranscription?, Error>
+
+    init(continuation: CheckedContinuation<FileTranscription?, Error>) {
+        self.continuation = continuation
+    }
+
+    func installTimeout(seconds: Double, onExpire: @escaping @Sendable () -> Void) {
+        lock.lock()
+        if resumed {
+            lock.unlock()
+            return
+        }
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            onExpire()
+            self?.finish(.failure(SpeechEngineError.timedOut))
+        }
+        lock.unlock()
+    }
+
+    func finish(_ result: Result<FileTranscription?, Error>) {
+        lock.lock()
+        guard !resumed else {
+            lock.unlock()
+            return
+        }
+        resumed = true
+        let t = timeoutTask
+        timeoutTask = nil
+        lock.unlock()
+        t?.cancel()
+        continuation.resume(with: result)
+    }
+}
 
 /// Collects results on a background task while the analyzer runs.
 private final class ResultBox<Result>: @unchecked Sendable {

@@ -168,6 +168,8 @@ final class RecorderController: ObservableObject {
     @Published private(set) var systemAudioError: String?
     @Published private(set) var isTestingSystemAudio = false
     @Published private(set) var systemAudioTestMessage: String?
+    /// Persisted flag set once macOS System Audio Capture has successfully started or probed.
+    @Published private(set) var hasVerifiedSystemAudio: Bool = UserDefaults.standard.bool(forKey: "aear.hasVerifiedSystemAudio")
     /// Pairing code stored in macOS Keychain for mutually authenticated TLS-PSK LAN sync.
     @Published private(set) var lanPairingCode: String = ""
     /// Feedback shown after cleaning historical silent audio chunks.
@@ -196,12 +198,20 @@ final class RecorderController: ObservableObject {
     private var manualOverrideRecording = false
     /// Published mirror of `manualOverrideRecording` so UI distinguishes ad-hoc recording from call recording.
     @Published private(set) var isManualAdHocRecording = false
+    /// Temporary system-audio capture override for muted webinars/online lectures; resets automatically when stopped.
+    private var manualSystemAudioOverride = false
+    @Published private(set) var isManualSystemAudioOverrideActive = false
 
     private var hotkey: GlobalHotkey?
     private var timers: [Timer] = []
     private var freshnessTimer: Timer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var deviceChangeWork: DispatchWorkItem?
+    private var isScreenLocked = false
+    private var screenLockHoldActive = false
+    private var lastSpeechLevelAt: Date = .distantPast
+    private static let screenLockQuietGraceSeconds: TimeInterval = 120
 
     private var shutDown = false
     /// A start or stop is in flight; whatever is wanted is reconciled once it is done.
@@ -282,7 +292,10 @@ final class RecorderController: ObservableObject {
         case .standby:
             return "等待通话中"
         case .recording:
-            return isManualAdHocRecording ? "临时录音中" : "录音中"
+            if isManualAdHocRecording {
+                return isManualSystemAudioOverrideActive ? "线上讲座录制中" : "临时录音中"
+            }
+            return "录音中"
         case .paused:
             return "已自动暂停"
         case .failed:
@@ -341,7 +354,8 @@ final class RecorderController: ObservableObject {
             }
             return settings.inputDeviceName ?? "指定麦克风"
         }
-        return inputDevices.first(where: { $0.isDefault })?.name ?? (deviceName.isEmpty ? "选择收音设备" : deviceName)
+        return AudioDevices.preferredAutomaticInput(from: inputDevices)?.name
+            ?? (deviceName.isEmpty ? "选择收音设备" : deviceName)
     }
 
     var selectedInputLabel: String {
@@ -351,8 +365,8 @@ final class RecorderController: ObservableObject {
             }
             return (settings.inputDeviceName ?? "指定麦克风") + "（未连接）"
         }
-        let sysDefault = inputDevices.first(where: { $0.isDefault })?.name ?? AudioDevices.defaultInputName
-        return "跟随系统默认（\(sysDefault)）"
+        let autoPicked = AudioDevices.preferredAutomaticInput(from: inputDevices)?.name ?? AudioDevices.defaultInputName
+        return "跟随系统默认（\(autoPicked)）"
     }
 
     var isUsingFallbackInput: Bool {
@@ -429,6 +443,8 @@ final class RecorderController: ObservableObject {
         settings.recordingMode = mode
         manualOverrideRecording = false
         isManualAdHocRecording = false
+        manualSystemAudioOverride = false
+        isManualSystemAudioOverrideActive = false
         var shouldProbeSystemAudio = false
         if mode == .meetingsOnly {
             if settings.systemAudioMode == .off {
@@ -453,6 +469,7 @@ final class RecorderController: ObservableObject {
         } else {
             log(.settingsChanged, "已切换到「全天持续录音」模式")
         }
+        reconcileScreenLockHold()
         reconcile()
         reconcileSystemAudio()
         if shouldProbeSystemAudio {
@@ -500,6 +517,12 @@ final class RecorderController: ObservableObject {
         }
     }
 
+    private func markSystemAudioVerified() {
+        guard !hasVerifiedSystemAudio else { return }
+        hasVerifiedSystemAudio = true
+        UserDefaults.standard.set(true, forKey: "aear.hasVerifiedSystemAudio")
+    }
+
     func testAndAuthorizeSystemAudio() {
         guard !isTestingSystemAudio else { return }
         isTestingSystemAudio = true
@@ -507,6 +530,7 @@ final class RecorderController: ObservableObject {
         if systemAudioTap.isRunning {
             let hasSignal = recorder.systemAudioMixer.hasNonZeroAudio
             isTestingSystemAudio = false
+            markSystemAudioVerified()
             systemAudioTestMessage = hasSignal
                 ? "已确认收到系统声音，双轨录制正常工作"
                 : "系统声音采集已开启，当前没有其它软件正在播放声音；对方讲话或播放音频时会自动录到右声道（若通话时仍无对方声音，请检查「仅系统音频录制」权限）"
@@ -516,6 +540,7 @@ final class RecorderController: ObservableObject {
             do {
                 let hasSignal = try await SystemAudioTap.probePermissionAndSignal(durationSeconds: 1.5)
                 systemAudioError = nil
+                markSystemAudioVerified()
                 systemAudioTestMessage = hasSignal
                     ? "已授权并收到电脑系统声音，双轨通话录制已就绪"
                     : "系统音频采集已就绪（当前暂无软件正在放音；如未曾弹窗授权，请点右侧「打开隐私设置」确认已开启 A-ear 的「仅系统音频录制」）"
@@ -532,14 +557,22 @@ final class RecorderController: ObservableObject {
         let generation = systemAudioGeneration
 
         let desiredScope: SystemAudioTap.Scope?
-        if status == .recording, recorder.isRecording, settings.systemAudioMode != .off {
-            switch settings.systemAudioMode {
-            case .off:
-                desiredScope = nil
-            case .always:
-                desiredScope = .global
-            case .autoInMeeting:
-                desiredScope = activeMeeting != nil ? .global : nil
+        if status == .recording, recorder.isRecording {
+            if manualSystemAudioOverride {
+                desiredScope = .filteredCalls(excludeIdleBrowsers: false)
+            } else {
+                switch settings.systemAudioMode {
+                case .off:
+                    desiredScope = nil
+                case .always:
+                    desiredScope = .filteredCalls(excludeIdleBrowsers: false)
+                case .autoInMeeting:
+                    if let meeting = activeMeeting {
+                        desiredScope = .filteredCalls(excludeIdleBrowsers: meeting.app != .otherCall)
+                    } else {
+                        desiredScope = nil
+                    }
+                }
             }
         } else {
             desiredScope = nil
@@ -560,6 +593,7 @@ final class RecorderController: ObservableObject {
                         guard let self, self.systemAudioGeneration == generation else { return }
                         self.isSystemAudioActive = true
                         self.systemAudioError = nil
+                        self.markSystemAudioVerified()
                     }
                 } catch {
                     await MainActor.run { [weak self] in
@@ -581,6 +615,9 @@ final class RecorderController: ObservableObject {
             return
         }
         lastLevelAt = Date()
+        if dBFS > -42 {
+            lastSpeechLevelAt = lastLevelAt
+        }
         let normalized = min(max((dBFS + 66) / 56, 0.05), 1.0)
         meter.push(normalized: normalized)
     }
@@ -610,8 +647,9 @@ final class RecorderController: ObservableObject {
         }
         let roots = Self.recoveryRoots(for: initial.primaryLocation)
         let store = store
+        let shouldLoadLanCode = initial.lanSyncEnabled
         maintenanceQueue.async {
-            let pairingCode = LanSecurity.loadOrCreatePairingCode()
+            let pairingCode = shouldLoadLanCode ? LanSecurity.loadOrCreatePairingCode() : ""
             let recovered = Self.recoverLeftovers(in: roots)
             let repaired = ChunkIndexRepair.repair(store: store, roots: roots, inspect: ChunkFile.durationMS(of:))
             Task { @MainActor in
@@ -661,6 +699,8 @@ final class RecorderController: ObservableObject {
         freshnessTimer = nil
         workspaceObservers.forEach { NotificationCenter.default.removeObserver($0) }
         workspaceObservers = []
+        distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+        distributedObservers = []
         deviceChangeWork?.cancel()
         meetingDetector.stop()
         systemAudioTap.stop()
@@ -696,6 +736,23 @@ final class RecorderController: ObservableObject {
                 MainActor.assumeIsolated { self?.shutdown() }
             },
         ]
+        let distributed = DistributedNotificationCenter.default()
+        distributedObservers = [
+            distributed.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isScreenLocked = true
+                    self.reconcileScreenLockHold()
+                }
+            },
+            distributed.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.isScreenLocked = false
+                    self.reconcileScreenLockHold()
+                }
+            },
+        ]
         timers = [
             Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.watchdogTick() }
@@ -722,6 +779,7 @@ final class RecorderController: ObservableObject {
                 if hadMeeting != hasMeeting {
                     self.onActiveMeetingChanged?(hasMeeting)
                 }
+                self.reconcileScreenLockHold()
                 self.reconcile()
                 self.reconcileSystemAudio()
                 if let meeting, previousApp != meeting.app, self.settings.systemAudioMode == .autoInMeeting {
@@ -744,12 +802,15 @@ final class RecorderController: ObservableObject {
                 if manualOverrideRecording {
                     manualOverrideRecording = false
                     isManualAdHocRecording = false
+                    manualSystemAudioOverride = false
+                    isManualSystemAudioOverrideActive = false
                     stoppingForUser = true
                     if storageHold == nil && !sleeping && activeMeeting == nil && wantsRecording {
                         status = .standby
                         meter.clear(stalled: false)
                     }
                     reconcile()
+                    reconcileSystemAudio()
                 } else {
                     pauseByUser()
                 }
@@ -763,9 +824,84 @@ final class RecorderController: ObservableObject {
         if wantsRecording { pauseByUser() } else { resumeByUser() }
     }
 
+    enum MenuBarMode: Equatable {
+        case continuous
+        case meetingsOnly
+        case paused
+    }
+
+    var activeMenuBarMode: MenuBarMode {
+        guard wantsRecording else { return .paused }
+        return settings.recordingMode == .continuous ? .continuous : .meetingsOnly
+    }
+
+    func setMenuBarMode(_ target: MenuBarMode) {
+        switch target {
+        case .paused:
+            pauseByUser()
+        case .continuous:
+            if settings.recordingMode != .continuous {
+                wantsRecording = true
+                setRecordingMode(.continuous)
+            } else if !wantsRecording {
+                resumeByUser()
+            }
+        case .meetingsOnly:
+            if settings.recordingMode != .meetingsOnly {
+                setRecordingMode(.meetingsOnly)
+            } else if manualOverrideRecording {
+                manualOverrideRecording = false
+                isManualAdHocRecording = false
+                manualSystemAudioOverride = false
+                isManualSystemAudioOverrideActive = false
+                stoppingForUser = true
+                if storageHold == nil && !sleeping && activeMeeting == nil && wantsRecording {
+                    status = .standby
+                    meter.clear(stalled: false)
+                }
+                reconcileScreenLockHold()
+                reconcile()
+                reconcileSystemAudio()
+            } else if !wantsRecording {
+                resumeByUser()
+            }
+        }
+    }
+
+    /// One-click toggle for manual computer-audio capture (e.g. muted webinars/videos) from the menu bar.
+    func toggleManualSystemAudio() {
+        if isManualSystemAudioOverrideActive {
+            if isManualAdHocRecording {
+                manualOverrideRecording = false
+                isManualAdHocRecording = false
+                manualSystemAudioOverride = false
+                isManualSystemAudioOverrideActive = false
+                stoppingForUser = true
+                if storageHold == nil && !sleeping && activeMeeting == nil {
+                    status = (wantsRecording && settings.recordingMode == .meetingsOnly) ? .standby : .idle
+                    meter.clear(stalled: false)
+                }
+                reconcileScreenLockHold()
+                reconcile()
+                reconcileSystemAudio()
+            } else {
+                setManualSystemAudioOverride(false)
+            }
+        } else {
+            if status == .recording {
+                setManualSystemAudioOverride(true)
+            } else if settings.recordingMode == .continuous {
+                resumeByUser()
+                setManualSystemAudioOverride(true)
+            } else {
+                startManualRecording(includeSystemAudio: true)
+            }
+        }
+    }
+
     /// Starts an ad-hoc manual recording while in meetings-only standby mode, returning to
-    /// call monitoring automatically once stopped.
-    func startManualRecording() {
+    /// call monitoring automatically once stopped. Set `includeSystemAudio` for muted webinars/lectures.
+    func startManualRecording(includeSystemAudio: Bool = false) {
         let auth = AVCaptureDevice.authorizationStatus(for: .audio)
         if auth == .denied || auth == .restricted {
             status = .failed(reason: "未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 A-ear")
@@ -774,25 +910,44 @@ final class RecorderController: ObservableObject {
         }
         manualOverrideRecording = true
         isManualAdHocRecording = true
+        manualSystemAudioOverride = includeSystemAudio
+        isManualSystemAudioOverrideActive = includeSystemAudio
         wantsRecording = true
         nextAttemptAt = .distantPast
         if storageHold == nil && !sleeping {
             status = .recording
         }
+        reconcileScreenLockHold()
         reconcile()
+        reconcileSystemAudio()
+    }
+
+    /// Toggles temporary filtered system-audio capture (e.g. muted online lectures) without changing
+    /// persistent `systemAudioMode` to `.always`.
+    func setManualSystemAudioOverride(_ enabled: Bool) {
+        guard manualSystemAudioOverride != enabled else { return }
+        manualSystemAudioOverride = enabled
+        isManualSystemAudioOverrideActive = enabled
+        log(.settingsChanged, enabled ? "已临时开启线上讲座双轨收音" : "已结束线上讲座双轨收音")
+        reconcileScreenLockHold()
+        reconcileSystemAudio()
     }
 
     func pauseByUser() {
         wantsRecording = false
         manualOverrideRecording = false
         isManualAdHocRecording = false
+        manualSystemAudioOverride = false
+        isManualSystemAudioOverrideActive = false
         stoppingForUser = true
         nextAttemptAt = .distantPast
         if storageHold == nil && !sleeping {
             status = .idle
             meter.clear(stalled: false)
         }
+        reconcileScreenLockHold()
         reconcile()
+        reconcileSystemAudio()
     }
 
     func resumeByUser() {
@@ -1006,6 +1161,9 @@ final class RecorderController: ObservableObject {
         if previous != nil, previous?.recordingSchedule != next.recordingSchedule, next.recordingMode == .continuous {
             applyScheduleChange(next.recordingSchedule)
         }
+        if previous != nil, previous?.pauseOnScreenLock != next.pauseOnScreenLock {
+            reconcileScreenLockHold()
+        }
         onSettingsChanged?(next)
         guard let previous else { return }
         if previous.inputDeviceUID != next.inputDeviceUID {
@@ -1065,7 +1223,7 @@ final class RecorderController: ObservableObject {
         case .meetingsOnly:
             wantsCapture = (wantsRecording && activeMeeting != nil) || manualOverrideRecording
         }
-        let shouldRecord = wantsCapture && storageHold == nil && !sleeping
+        let shouldRecord = wantsCapture && storageHold == nil && !sleeping && !screenLockHoldActive
         let isRunning = recorder.isRecording
         if shouldRecord {
             if isRunning, restartsRequested > restartsServed {
@@ -1083,6 +1241,9 @@ final class RecorderController: ObservableObject {
                 meter.clear(stalled: false)
             } else if !wantsRecording || sleeping {
                 status = .idle
+                meter.clear(stalled: false)
+            } else if screenLockHoldActive {
+                status = .paused(reason: "屏幕已锁定，解锁后自动继续")
                 meter.clear(stalled: false)
             } else if settings.recordingMode == .meetingsOnly {
                 status = .standby
@@ -1177,7 +1338,7 @@ final class RecorderController: ObservableObject {
             // Do not clobber optimistic `.recording` if the user switched back to continuous while stop was in flight.
             let shouldCaptureNow: Bool = {
                 switch settings.recordingMode {
-                case .continuous: return wantsRecording && storageHold == nil && !sleeping
+                case .continuous: return wantsRecording && storageHold == nil && !sleeping && !screenLockHoldActive
                 case .meetingsOnly: return ((wantsRecording && activeMeeting != nil) || manualOverrideRecording) && storageHold == nil && !sleeping
                 }
             }()
@@ -1189,6 +1350,9 @@ final class RecorderController: ObservableObject {
                 meter.clear(stalled: false)
             } else if !wantsRecording || sleeping {
                 status = .idle
+                meter.clear(stalled: false)
+            } else if screenLockHoldActive {
+                status = .paused(reason: "屏幕已锁定，解锁后自动继续")
                 meter.clear(stalled: false)
             } else if settings.recordingMode == .meetingsOnly {
                 status = .standby
@@ -1207,6 +1371,9 @@ final class RecorderController: ObservableObject {
     private var effectiveDeviceKey: String {
         if let uid = settings.inputDeviceUID, let chosenID = AudioDevices.deviceID(forUID: uid) {
             return String(chosenID)
+        }
+        if let autoDevice = AudioDevices.preferredAutomaticInput() {
+            return String(autoDevice.deviceID)
         }
         return AudioDevices.defaultInputID.map(String.init) ?? ""
     }
@@ -1315,7 +1482,18 @@ final class RecorderController: ObservableObject {
     func reconcileLanSyncServer() {
         lanSyncServer?.stop()
         lanSyncServer = nil
-        guard settings.lanSyncEnabled, !lanPairingCode.isEmpty else { return }
+        guard settings.lanSyncEnabled else { return }
+        if lanPairingCode.isEmpty {
+            maintenanceQueue.async { [weak self] in
+                let code = LanSecurity.loadOrCreatePairingCode()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lanPairingCode = code
+                    self.reconcileLanSyncServer()
+                }
+            }
+            return
+        }
         let storage = storage
         let stateBox = lanRecordingState
         let server = LanSyncServer(
@@ -1505,6 +1683,7 @@ final class RecorderController: ObservableObject {
         let housekeeper = housekeeper
         maintenanceQueue.async {
             let cleanup = (try? housekeeper.expireAudio(policy: policy)) ?? Housekeeper.Cleanup()
+            _ = try? housekeeper.pruneMetadata()
             guard cleanup.chunks > 0 else { return }
             Task { @MainActor in
                 self.log(.expired, "过了保留期（\(policy.label())），删除了 \(cleanup.chunks) 块录音的音频，文字保留")
@@ -1601,8 +1780,30 @@ final class RecorderController: ObservableObject {
         }
     }
 
+    private func reconcileScreenLockHold() {
+        let shouldHold = settings.recordingMode == .continuous
+            && settings.pauseOnScreenLock
+            && isScreenLocked
+            && activeMeeting == nil
+            && !manualOverrideRecording
+            && !manualSystemAudioOverride
+            && Date().timeIntervalSince(lastSpeechLevelAt) >= Self.screenLockQuietGraceSeconds
+        guard shouldHold != screenLockHoldActive else { return }
+        screenLockHoldActive = shouldHold
+        if shouldHold {
+            log(.stopped, "屏幕已锁定且环境安静，自动暂停录音")
+        } else {
+            nextAttemptAt = .distantPast
+            if wantsRecording && !sleeping {
+                log(.wake, "屏幕已解锁，继续录音")
+            }
+        }
+        reconcile()
+    }
+
     private func watchdogTick() {
         reconcileSchedule()
+        reconcileScreenLockHold()
         guard !busy, Date() >= nextAttemptAt else { return }
         switch status {
         case .recording:
@@ -1614,6 +1815,7 @@ final class RecorderController: ObservableObject {
             nextAttemptAt = .distantPast
             requestRestart()
         case .failed, .paused:
+            if screenLockHoldActive { return }
             // The microphone or the disk may be back.
             break
         case .idle, .standby:

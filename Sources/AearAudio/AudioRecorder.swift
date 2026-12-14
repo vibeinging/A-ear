@@ -621,13 +621,19 @@ public final class AudioRecorder: @unchecked Sendable {
             try? FileManager.default.removeItem(at: closed.url)
             return
         }
+        let recordedDeviceName: String
+        if closed.channels == 2, !deviceName.contains("系统") {
+            recordedDeviceName = deviceName.isEmpty ? "麦克风 + 系统音频" : "\(deviceName) + 系统音频"
+        } else {
+            recordedDeviceName = deviceName
+        }
         let chunk = SealedChunk(
             fileURL: closed.url,
             day: DayTime.dayKey(forMS: chunkStartMS),
             startMS: chunkStartMS,
             durationMS: chunkFramesWritten * 1000 / Int64(AudioSettings.sampleRate),
             byteCount: liveBytes,
-            deviceName: deviceName,
+            deviceName: recordedDeviceName,
             droppedFrames: chunkDroppedFrames
         )
         finalizeQueue.async { [weak self] in

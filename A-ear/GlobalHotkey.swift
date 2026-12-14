@@ -1,4 +1,5 @@
 import AearCore
+import AppKit
 import Carbon.HIToolbox
 import Foundation
 
@@ -16,6 +17,26 @@ extension HotkeyBinding {
     /// "⌥⌘R".
     var label: String {
         symbol + (Self.keyNames[Int(keyCode)] ?? "键 \(keyCode)")
+    }
+
+    /// Converts an `NSEvent` key press into a global `HotkeyBinding`, rejecting bare modifiers
+    /// and plain letter typing without `⌘`/`⌥`/`⌃` (unless a function key F1–F12).
+    static func from(keyCode: UInt16, modifierFlags: NSEvent.ModifierFlags) -> HotkeyBinding? {
+        let bareModifierCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+        guard !bareModifierCodes.contains(keyCode) else { return nil }
+        var mods: HotkeyModifiers = []
+        if modifierFlags.contains(.command) { mods.insert(.command) }
+        if modifierFlags.contains(.option) { mods.insert(.option) }
+        if modifierFlags.contains(.control) { mods.insert(.control) }
+        if modifierFlags.contains(.shift) { mods.insert(.shift) }
+
+        let functionKeyCodes: Set<Int> = [
+            kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+            kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12,
+        ]
+        let hasPrimaryModifier = mods.contains(.command) || mods.contains(.option) || mods.contains(.control)
+        guard hasPrimaryModifier || functionKeyCodes.contains(Int(keyCode)) else { return nil }
+        return HotkeyBinding(keyCode: UInt32(keyCode), modifiers: mods)
     }
 
     private static let keyNames: [Int: String] = [

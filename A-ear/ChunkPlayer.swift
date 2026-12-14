@@ -44,12 +44,16 @@ final class ChunkPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private var player: AVAudioPlayer?
     private var timer: Timer?
+    private var chunkID: Int64 = 0
     private var chunkStartMS: Int64 = 0
     private var sentences: [SegmentRecord] = []
     /// Wall-clock instant at which playback pauses by itself; set when one sentence is played alone.
     private var pauseAtMS: Int64?
     /// True while one sentence is being played on its own.
     @Published private(set) var isSingleSentence = false
+    /// Invoked when continuous playback naturally reaches the end of a chunk, so the caller can
+    /// seamlessly advance into the next chunk of the same conversation.
+    var onChunkFinished: ((_ finishedChunkID: Int64, _ lastSegmentID: Int64?) -> Void)?
 
     /// Sentences start at their first recognised character; a little lead-in keeps the first
     /// syllable whole, a little tail keeps the last one.
@@ -72,6 +76,7 @@ final class ChunkPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         player.currentTime = targetTime
         guard player.play() else { throw PlayerError.noOutput }
         self.player = player
+        chunkID = chunk.id
         chunkStartMS = chunk.startMS
         self.sentences = sentences
         self.segment = segment
@@ -133,6 +138,7 @@ final class ChunkPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func stop() {
         player?.stop()
         player = nil
+        chunkID = 0
         pauseAtMS = nil
         isSingleSentence = false
         segment = nil
@@ -144,7 +150,15 @@ final class ChunkPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in self.stop() }
+        Task { @MainActor in
+            let finishedChunk = self.chunkID
+            let lastSegID = self.nowPlaying?.id ?? self.sentences.last?.id
+            let wasSingle = self.isSingleSentence
+            self.stop()
+            if flag && !wasSingle, finishedChunk > 0 {
+                self.onChunkFinished?(finishedChunk, lastSegID)
+            }
+        }
     }
 
     private func tick() {

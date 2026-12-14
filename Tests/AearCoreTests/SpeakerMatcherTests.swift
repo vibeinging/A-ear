@@ -202,4 +202,42 @@ final class SpeakerMatcherTests: AearTestCase {
         XCTAssertEqual(byID[4]?.speakerID, "alice")
         XCTAssertEqual(byID[4]?.source, .auto)
     }
+
+    func testPropagationPreservesDualTrackLocalSelfLabelEvenWithoutMatchOrVoiceprint() {
+        let me = unit(1, 0, 0)
+        let bob = unit(0, 1, 0)
+        let matcher = SpeakerMatcher(samples: [
+            SpeakerSample(speakerID: "spk_self", segmentID: 1, negative: false, vector: me),
+            SpeakerSample(speakerID: "bob", segmentID: 2, negative: false, vector: bob),
+        ])
+
+        // Chunk 1: dual-track call with both "我" and "对方"
+        let c1ShortSelf = SegmentRecord(id: 10, chunkID: 1, startMS: 0, endMS: 400, day: "2026-12-10", text: "嗯", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto)
+        let c1UnknownVecSelf = SegmentRecord(id: 11, chunkID: 1, startMS: 500, endMS: 3_000, day: "2026-12-10", text: "好的我们继续", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto)
+        let c1Remote = SegmentRecord(id: 12, chunkID: 1, startMS: 3_200, endMS: 5_000, day: "2026-12-10", text: "没问题", speakerID: nil, speakerLabel: "对方", speakerSource: .auto)
+
+        // Chunk 2: dual-track stereo chunk where ONLY "我" spoke (passed via dualTrackChunkIDs, like chunk #1243)
+        let c2ShortSelf = SegmentRecord(id: 20, chunkID: 2, startMS: 10_000, endMS: 10_400, day: "2026-12-10", text: "对", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto)
+        let c2UnknownVecSelf = SegmentRecord(id: 21, chunkID: 2, startMS: 10_600, endMS: 13_000, day: "2026-12-10", text: "那今天就先到这里", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto)
+        let c2LooksLikeBobSelf = SegmentRecord(id: 22, chunkID: 2, startMS: 13_500, endMS: 15_500, day: "2026-12-10", text: "拜拜", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto)
+
+        let changes = SpeakerPropagation.plan(
+            segments: [c1ShortSelf, c1UnknownVecSelf, c1Remote, c2ShortSelf, c2UnknownVecSelf, c2LooksLikeBobSelf],
+            voiceprints: [
+                11: unit(0, 0, 1), // unknown vector
+                12: unit(0, 0, 1),
+                21: unit(0, 0, 1), // unknown vector
+                22: bob,           // even if noisy mic resembles another speaker
+            ],
+            matcher: matcher,
+            dualTrackChunkIDs: [2]
+        )
+        let byID = Dictionary(uniqueKeysWithValues: changes.map { ($0.segmentID, $0) })
+        XCTAssertNil(byID[10], "short dual-track local self segment must not be wiped")
+        XCTAssertNil(byID[11], "dual-track local self segment with unknown vector must not be wiped")
+        XCTAssertNil(byID[12], "dual-track remote segment must preserve 对方")
+        XCTAssertNil(byID[20], "short self-only dual-track chunk segment must not be wiped")
+        XCTAssertNil(byID[21], "self-only dual-track chunk segment with unknown vector must not be wiped")
+        XCTAssertNil(byID[22], "physical left mic channel must stay spk_self")
+    }
 }

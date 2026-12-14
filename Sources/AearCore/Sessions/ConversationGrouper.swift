@@ -41,9 +41,14 @@ public struct Conversation: Equatable, Sendable, Identifiable {
         }
     }
 
-    /// Whether this conversation includes dual-track remote call audio ("对方").
+    /// Whether this conversation includes dual-track call/meeting audio ("对方" or stereo local mic).
     public var isDualTrackCall: Bool {
-        segments.contains { $0.speakerLabel == "对方" }
+        if segments.contains(where: { $0.speakerLabel == "对方" }) { return true }
+        let hasScored = segments.contains { $0.speakerScore != nil }
+        let unscoredAutoSelfCount = segments.filter {
+            $0.speakerID == "spk_self" && $0.speakerLabel == "我" && $0.speakerSource == .auto && $0.speakerScore == nil
+        }.count
+        return !hasScored && unscoredAutoSelfCount >= 2
     }
 
     /// Whether this conversation is a short/ambient snippet that should be collapsed in the timeline
@@ -76,6 +81,33 @@ public enum ConversationGrouper {
     public static let minOfflineAutoSummaryCharacters = 150
     public static let minMeetingAutoSummarySentences = 4
 
+    /// Identifies chunk IDs recorded in dual-track call/webinar mode from chunk metadata and
+    /// channel-attributed segments, so a 5-minute solo-speaker chunk inside a long meeting never
+    /// falsely splits the meeting into separate conversations.
+    public static func inferCallChunkIDs(
+        segments: [SegmentRecord],
+        chunks: [ChunkRecord] = []
+    ) -> Set<Int64> {
+        var ids = Set(chunks.filter { $0.deviceName.contains("系统") }.map(\.id))
+        var unscoredAutoSelfByChunk: [Int64: Int] = [:]
+        var scoredChunks: Set<Int64> = []
+
+        for seg in segments {
+            if seg.speakerLabel == "对方" {
+                ids.insert(seg.chunkID)
+            }
+            if seg.speakerScore != nil {
+                scoredChunks.insert(seg.chunkID)
+            } else if seg.speakerID == "spk_self", seg.speakerLabel == "我", seg.speakerSource == .auto {
+                unscoredAutoSelfByChunk[seg.chunkID, default: 0] += 1
+            }
+        }
+        for (chunkID, count) in unscoredAutoSelfByChunk where count >= 2 && !scoredChunks.contains(chunkID) {
+            ids.insert(chunkID)
+        }
+        return ids
+    }
+
     /// Groups sentences into occasions using multi-signal boundaries:
     /// 1. Calendar/context windows (forces split across back-to-back meetings, preserves pauses inside one meeting).
     /// 2. Dual-track call/meeting chunks (entering or hanging up a call splits the occasion).
@@ -91,9 +123,7 @@ public enum ConversationGrouper {
             if $0.startMS != $1.startMS { return $0.startMS < $1.startMS }
             return $0.id < $1.id
         }
-        let detectedCallChunks = callChunkIDs ?? Set(
-            sorted.filter { $0.speakerLabel == "对方" }.map(\.chunkID)
-        )
+        let detectedCallChunks = callChunkIDs ?? inferCallChunkIDs(segments: sorted)
 
         var conversations: [Conversation] = []
         for segment in sorted {
@@ -154,9 +184,7 @@ public enum ConversationGrouper {
     ) -> Bool {
         guard !conversation.segments.isEmpty else { return false }
 
-        let detectedCallChunks = callChunkIDs ?? Set(
-            conversation.segments.filter { $0.speakerLabel == "对方" }.map(\.chunkID)
-        )
+        let detectedCallChunks = callChunkIDs ?? inferCallChunkIDs(segments: conversation.segments)
         let isCall = conversation.segments.contains { detectedCallChunks.contains($0.chunkID) }
         let matchedWindow = matchingWindow(for: conversation, in: windows)
 

@@ -14,6 +14,28 @@ public struct InputDevice: Sendable, Identifiable, Equatable {
     public var isVirtual: Bool {
         transport == "虚拟" || transport == "聚合设备"
     }
+
+    public var isBluetooth: Bool {
+        transport == "蓝牙"
+    }
+
+    public init(
+        id: String,
+        uid: String,
+        deviceID: AudioDeviceID,
+        name: String,
+        manufacturer: String,
+        transport: String,
+        isDefault: Bool
+    ) {
+        self.id = id
+        self.uid = uid
+        self.deviceID = deviceID
+        self.name = name
+        self.manufacturer = manufacturer
+        self.transport = transport
+        self.isDefault = isDefault
+    }
 }
 
 /// Input devices as CoreAudio sees them — the same list AVAudioEngine picks from.
@@ -28,6 +50,30 @@ public enum AudioDevices {
                 if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
+    }
+
+    /// Picks the best automatic microphone when the user chooses "follow system default".
+    /// Avoids switching Bluetooth headphones out of A2DP stereo music mode into HFP call mode
+    /// whenever a wired/USB or built-in physical microphone is also connected.
+    public static func preferredAutomaticInput(from candidates: [InputDevice]? = nil) -> InputDevice? {
+        let all = candidates ?? inputs()
+        guard !all.isEmpty else { return nil }
+        if let sysDefault = all.first(where: { $0.isDefault && !$0.isVirtual }) {
+            if !sysDefault.isBluetooth {
+                return sysDefault
+            }
+            if let nonBluetoothPhysical = all.first(where: { !$0.isVirtual && !$0.isBluetooth }) {
+                return nonBluetoothPhysical
+            }
+            return sysDefault
+        }
+        if let nonBluetoothPhysical = all.first(where: { !$0.isVirtual && !$0.isBluetooth }) {
+            return nonBluetoothPhysical
+        }
+        if let firstPhysical = all.first(where: { !$0.isVirtual }) {
+            return firstPhysical
+        }
+        return all.first(where: { $0.isDefault }) ?? all.first
     }
 
     public static func deviceID(forUID uid: String) -> AudioDeviceID? {
