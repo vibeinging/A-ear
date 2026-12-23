@@ -142,6 +142,7 @@ final class TranscriptController: ObservableObject {
     /// Precomputed conversations sorted newest-first for the split-view timeline list & detail pane.
     @Published private(set) var conversationItems: [ConversationItemMeta] = []
     @Published private(set) var chunkDevices: [Int64: String] = [:]
+    private var dayCallChunkIDs: Set<Int64> = []
     @Published private(set) var dayNotes: [NoteRecord] = []
     @Published private(set) var dayMeetings: [CalendarMeeting] = []
     @Published private(set) var calendarAuthorized = false
@@ -507,11 +508,17 @@ final class TranscriptController: ObservableObject {
             let dayMeetings = calendarAuthorized ? calendar.meetings(onDay: targetDay) : []
             let windows = Self.contextWindows(from: dayMeetings)
             let chunkOrigins = Dictionary(uniqueKeysWithValues: dayChunks.map { ($0.id, $0.origin) })
-            let callChunkIDs = ConversationGrouper.inferCallChunkIDs(segments: segments, chunks: dayChunks)
+            let callEvents = (try? store.callDetectionTimestampsMS(onDay: targetDay, chunks: dayChunks)) ?? []
+            let callChunkIDs = ConversationGrouper.inferCallChunkIDs(
+                segments: segments,
+                chunks: dayChunks,
+                callEventTimesMS: callEvents
+            )
             let convs = ConversationGrouper.group(segments, windows: windows, callChunkIDs: callChunkIDs, chunkOrigins: chunkOrigins)
             let items = Self.buildConversationItems(
                 conversations: convs,
                 chunkDevices: chunkDevices,
+                callChunkIDs: callChunkIDs,
                 dayNotes: dayNotes,
                 dayMeetings: dayMeetings,
                 summariesMap: summariesMap,
@@ -525,6 +532,7 @@ final class TranscriptController: ObservableObject {
 
             await MainActor.run { [weak self] in
                 guard let self, self.reloadGeneration == generation, self.day == targetDay else { return }
+                self.dayCallChunkIDs = callChunkIDs
                 if self.chunkDevices != chunkDevices { self.chunkDevices = chunkDevices }
                 if self.dayNotes != dayNotes { self.dayNotes = dayNotes }
                 if self.daySummariesMap != summariesMap { self.daySummariesMap = summariesMap }
@@ -554,6 +562,7 @@ final class TranscriptController: ObservableObject {
     nonisolated private static func buildConversationItems(
         conversations: [Conversation],
         chunkDevices: [Int64: String],
+        callChunkIDs: Set<Int64>,
         dayNotes: [NoteRecord],
         dayMeetings: [CalendarMeeting],
         summariesMap: [Int64: ConversationSummaryRecord],
@@ -565,12 +574,18 @@ final class TranscriptController: ObservableObject {
             let badge = Self.sourceBadgeInfo(for: conversation, chunkDevices: chunkDevices)
             let notes = dayNotes.filter { $0.conversationStartMS == conversation.startMS }
             let summary = summariesMap[conversation.startMS]
-            let isDualTrackCall = conversation.isDualTrackCall
+            let isDualTrackCall = conversation.isDualTrackCall || conversation.segments.contains { seg in
+                guard let dev = chunkDevices[seg.chunkID] else { return false }
+                return dev.contains("系统")
+            }
+            let isLocalCallOrMeeting = isDualTrackCall || conversation.segments.contains {
+                callChunkIDs.contains($0.chunkID)
+            }
             let isBystander: Bool = {
                 guard hasSelfVoiceprint,
                       conversation.segments.count >= 4,
                       meeting == nil,
-                      !isDualTrackCall else { return false }
+                      !isLocalCallOrMeeting else { return false }
                 let userSpoke = conversation.segments.contains { seg in
                     if let selfSpeakerID, seg.speakerID == selfSpeakerID { return true }
                     return seg.displaySpeaker == "我"
@@ -581,7 +596,8 @@ final class TranscriptController: ObservableObject {
                 hasSummary: summary != nil,
                 hasMeeting: meeting != nil,
                 hasNotes: !notes.isEmpty,
-                isAmbientBystander: isBystander
+                isAmbientBystander: isBystander,
+                isLocalCallOrMeeting: isLocalCallOrMeeting
             )
             let startClock = String(DayTime.clockString(forMS: conversation.startMS).prefix(5))
             let title: String
@@ -591,6 +607,8 @@ final class TranscriptController: ObservableObject {
                 title = meetingTitle
             } else if isDualTrackCall {
                 title = "双轨通话 · \(startClock)"
+            } else if isLocalCallOrMeeting {
+                title = "通话会议 · \(startClock)"
             } else if let firstText = conversation.segments.first?.displayText.trimmingCharacters(in: .whitespacesAndNewlines),
                       !firstText.isEmpty {
                 title = firstText.count > 22 ? String(firstText.prefix(22)) + "…" : firstText
@@ -704,6 +722,7 @@ final class TranscriptController: ObservableObject {
                     self.conversationItems = Self.buildConversationItems(
                         conversations: self.conversations,
                         chunkDevices: self.chunkDevices,
+                        callChunkIDs: self.dayCallChunkIDs,
                         dayNotes: self.dayNotes,
                         dayMeetings: self.dayMeetings,
                         summariesMap: map,
@@ -1721,7 +1740,12 @@ final class TranscriptController: ObservableObject {
         guard !segments.isEmpty else { return ([], []) }
         let chunks = (try? store.chunks(onDay: dayKey)) ?? []
         let chunkOrigins = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0.origin) })
-        let callChunkIDs = ConversationGrouper.inferCallChunkIDs(segments: segments, chunks: chunks)
+        let callEvents = (try? store.callDetectionTimestampsMS(onDay: dayKey, chunks: chunks)) ?? []
+        let callChunkIDs = ConversationGrouper.inferCallChunkIDs(
+            segments: segments,
+            chunks: chunks,
+            callEventTimesMS: callEvents
+        )
         let windows = contextWindows(from: meetings)
         let conversations = ConversationGrouper.group(segments, windows: windows, callChunkIDs: callChunkIDs, chunkOrigins: chunkOrigins)
         guard !conversations.isEmpty else { return ([], []) }

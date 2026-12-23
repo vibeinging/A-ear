@@ -201,6 +201,14 @@ final class RecorderController: ObservableObject {
     /// Temporary system-audio capture override for muted webinars/online lectures; resets automatically when stopped.
     private var manualSystemAudioOverride = false
     @Published private(set) var isManualSystemAudioOverrideActive = false
+    /// Temporary microphone mute during dual-track calls ("闭麦听会：仅录电脑声音"); resets automatically when call ends.
+    @Published private(set) var isCallMicMuted = false
+    /// Hardware input mute state reported by CoreAudio (`kAudioDevicePropertyMute`).
+    @Published private(set) var isHardwareInputMuted = false
+
+    var isEffectiveCallMicMuted: Bool {
+        isSystemAudioActive && (isCallMicMuted || isHardwareInputMuted)
+    }
 
     private var hotkey: GlobalHotkey?
     private var timers: [Timer] = []
@@ -552,36 +560,51 @@ final class RecorderController: ObservableObject {
         }
     }
 
+    private var currentMeetingContextLabel: String? {
+        if let meeting = activeMeeting {
+            return meeting.app.displayName
+        }
+        if manualSystemAudioOverride {
+            return "线上讲座"
+        }
+        return nil
+    }
+
+    private func desiredSystemAudioScope(assumingRecording: Bool = false) -> SystemAudioTap.Scope? {
+        let activeCapture = assumingRecording || (status == .recording && recorder.isRecording)
+        guard activeCapture else { return nil }
+        if manualSystemAudioOverride {
+            return .filteredCalls(excludeIdleBrowsers: false)
+        }
+        switch settings.systemAudioMode {
+        case .off:
+            return nil
+        case .always:
+            return .filteredCalls(excludeIdleBrowsers: false)
+        case .autoInMeeting:
+            if let meeting = activeMeeting {
+                return .filteredCalls(excludeIdleBrowsers: meeting.app != .otherCall)
+            }
+            return nil
+        }
+    }
+
     func reconcileSystemAudio() {
+        recorder.activeMeetingLabel = currentMeetingContextLabel
         systemAudioGeneration &+= 1
         let generation = systemAudioGeneration
 
-        let desiredScope: SystemAudioTap.Scope?
-        if status == .recording, recorder.isRecording {
-            if manualSystemAudioOverride {
-                desiredScope = .filteredCalls(excludeIdleBrowsers: false)
-            } else {
-                switch settings.systemAudioMode {
-                case .off:
-                    desiredScope = nil
-                case .always:
-                    desiredScope = .filteredCalls(excludeIdleBrowsers: false)
-                case .autoInMeeting:
-                    if let meeting = activeMeeting {
-                        desiredScope = .filteredCalls(excludeIdleBrowsers: meeting.app != .otherCall)
-                    } else {
-                        desiredScope = nil
-                    }
-                }
-            }
-        } else {
-            desiredScope = nil
-        }
+        let desiredScope = desiredSystemAudioScope(assumingRecording: false)
 
         if desiredScope == nil {
             meter.clearSystem()
             isSystemAudioActive = false
             systemAudioError = nil
+            if isCallMicMuted || isHardwareInputMuted || recorder.isMicrophoneMuted {
+                isCallMicMuted = false
+                isHardwareInputMuted = false
+                recorder.isMicrophoneMuted = false
+            }
         }
 
         let controller = systemAudio
@@ -609,12 +632,28 @@ final class RecorderController: ObservableObject {
         }
     }
 
+    /// Toggles one-click microphone mute during dual-track calls ("闭麦听会"), keeping computer audio recording cleanly.
+    func toggleCallMicMute() {
+        isCallMicMuted.toggle()
+        recorder.isMicrophoneMuted = isCallMicMuted || isHardwareInputMuted
+        if isCallMicMuted || isHardwareInputMuted {
+            meter.push(normalized: 0)
+            log(.settingsChanged, "已开启闭麦听会（仅录制电脑声音，屏蔽麦克风环境音）")
+        } else {
+            log(.settingsChanged, "已恢复双轨收音（同时录制麦克风与电脑声音）")
+        }
+    }
+
     private func pushLevel(_ dBFS: Float) {
         guard status == .recording else {
             meter.clear(stalled: false)
             return
         }
         lastLevelAt = Date()
+        if isEffectiveCallMicMuted {
+            meter.push(normalized: 0)
+            return
+        }
         if dBFS > -42 {
             lastSpeechLevelAt = lastLevelAt
         }
@@ -627,6 +666,17 @@ final class RecorderController: ObservableObject {
         guard status == .recording else {
             meter.clear(stalled: false)
             return
+        }
+        if isSystemAudioActive {
+            let activeID = UInt32(deviceKey) ?? AudioDevices.defaultInputID
+            let hwMuted = activeID.map(AudioDevices.isInputMuted) ?? false
+            if hwMuted != isHardwareInputMuted {
+                isHardwareInputMuted = hwMuted
+                recorder.isMicrophoneMuted = isCallMicMuted || hwMuted
+                if hwMuted || isCallMicMuted {
+                    meter.push(normalized: 0)
+                }
+            }
         }
         let silentFor = Date().timeIntervalSince(lastLevelAt)
         if silentFor > 1.5 {
@@ -704,6 +754,9 @@ final class RecorderController: ObservableObject {
         deviceChangeWork?.cancel()
         meetingDetector.stop()
         systemAudioTap.stop()
+        isCallMicMuted = false
+        isHardwareInputMuted = false
+        recorder.isMicrophoneMuted = false
         lanSyncServer?.stop()
         lanSyncServer = nil
         deviceObserver.stop()
@@ -1260,6 +1313,19 @@ final class RecorderController: ObservableObject {
         busy = true
         // This stop serves every restart asked for so far.
         restartsServed = restartsRequested
+        recorder.activeMeetingLabel = currentMeetingContextLabel
+        let prewarmScope: SystemAudioTap.Scope?
+        let prewarmGeneration: UInt64
+        if operation == .start {
+            prewarmScope = desiredSystemAudioScope(assumingRecording: true)
+            if prewarmScope != nil {
+                systemAudioGeneration &+= 1
+            }
+            prewarmGeneration = systemAudioGeneration
+        } else {
+            prewarmScope = nil
+            prewarmGeneration = systemAudioGeneration
+        }
         Task {
             let outcome: Result<String, Error>
             switch operation {
@@ -1275,6 +1341,22 @@ final class RecorderController: ObservableObject {
                     outcome = .failure(EngineCaptureSource.Failure.cannotStart("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 A-ear"))
                     break
                 }
+                if let scope = prewarmScope {
+                    do {
+                        try await systemAudio.start(scope: scope)
+                        if self.systemAudioGeneration == prewarmGeneration {
+                            self.isSystemAudioActive = true
+                            self.systemAudioError = nil
+                            self.markSystemAudioVerified()
+                        }
+                    } catch {
+                        if self.systemAudioGeneration == prewarmGeneration {
+                            self.isSystemAudioActive = false
+                            self.systemAudioError = error.localizedDescription
+                            self.logProblem("系统声音录制失败：\(error.localizedDescription)")
+                        }
+                    }
+                }
                 do {
                     let chosenUID = settings.inputDeviceUID
                     let replayURL = verification.replayFile
@@ -1287,6 +1369,10 @@ final class RecorderController: ObservableObject {
                     )
                     outcome = .success(name)
                 } catch {
+                    if prewarmScope != nil {
+                        await systemAudio.stop()
+                        self.isSystemAudioActive = false
+                    }
                     outcome = .failure(error)
                 }
             case .stop:
@@ -1321,6 +1407,7 @@ final class RecorderController: ObservableObject {
             failureStreak = 0
             status = .recording
             log(.started, name)
+            reconcileSystemAudio()
         case (.start, .failure(let error)):
             keepAwake.end()
             let message = Self.describe(error)

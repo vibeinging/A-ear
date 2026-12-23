@@ -35,6 +35,9 @@ struct MenuBarPopover: View {
                         DualTrackCallMeterBanner(
                             meter: controller.meter,
                             title: bannerTitle,
+                            isMicMuted: controller.isEffectiveCallMicMuted,
+                            isHardwareMuted: controller.isHardwareInputMuted && !controller.isCallMicMuted,
+                            onToggleMicMute: { controller.toggleCallMicMute() },
                             onOpenPrivacy: { controller.openSystemAudioPrivacySettings() }
                         )
                     }

@@ -505,4 +505,112 @@ final class EndToEndFeatureTests: XCTestCase {
         XCTAssertFalse(MeetingDetector.isWebBrowserProcess(bundleID: "com.tinyspeck.slackmacgap", executablePath: ""))
         XCTAssertFalse(MeetingDetector.isWebBrowserProcess(bundleID: "com.hnc.Discord", executablePath: ""))
     }
+
+    func testDualTrackLeftChannelDropsSpeakerphoneEchoAndDistantMurmurs() {
+        let right = [
+            TranscribedSegment(startMS: 1_000, endMS: 4_200, text: "今天下午三点我们过一下会员数据方案")
+        ]
+        let left = [
+            // 0: User close-talk opening -> keep
+            TranscribedSegment(startMS: 0, endMS: 900, text: "喂你好能听到吗"),
+            // 1: Acoustic echo from speakerphone (delayed ~120ms, high text similarity) -> drop as echo
+            TranscribedSegment(startMS: 1_120, endMS: 4_300, text: "今天下午三点，我们过一下会员数据方案。"),
+            // 2: User close-talk reply -> keep
+            TranscribedSegment(startMS: 4_500, endMS: 6_200, text: "好没问题我准时参加"),
+            // 3: Extreme distant background murmur (<= peak - 20 dB and < -42 dBFS) -> drop as distant noise
+            TranscribedSegment(startMS: 6_800, endMS: 8_600, text: "隔壁远处很小声的闲聊"),
+        ]
+        let leftRMS: [Float?] = [-18.0, -29.0, -19.5, -45.5]
+
+        let filtered = SpeechEngine.filterDualTrackLeftChannel(
+            left: left,
+            right: right,
+            leftRMSDB: leftRMS
+        )
+        XCTAssertEqual(filtered.droppedEchoCount, 1)
+        XCTAssertEqual(filtered.droppedDistantCount, 1)
+        XCTAssertEqual(filtered.kept.map(\.text), ["喂你好能听到吗", "好没问题我准时参加"])
+    }
+
+    func testCallMicMuteZeroesLeftChannelWhilePreservingRightSystemAudio() throws {
+        final class SyntheticMicSource: CaptureSource, @unchecked Sendable {
+            let deviceName = "MN108(0.0.3)"
+            let format = AudioSettings.pcmFormat
+            private var handler: (@Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void)?
+
+            func start(_ handler: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) throws {
+                self.handler = handler
+            }
+
+            func emitSine(frames: AVAudioFrameCount, frequency: Float, amplitude: Float) {
+                guard let handler,
+                      let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+                buf.frameLength = frames
+                let ptr = buf.floatChannelData![0]
+                for i in 0..<Int(frames) {
+                    let t = Float(i) / Float(AudioSettings.sampleRate)
+                    ptr[i] = amplitude * sin(2 * .pi * frequency * t)
+                }
+                handler(buf, AVAudioTime(hostTime: mach_absolute_time()))
+            }
+
+            func stop() {
+                handler = nil
+            }
+        }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("aear-e2e-micmute-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let recorder = AudioRecorder(options: .init(outputDirectory: tmp, chunkSeconds: 60))
+        var sealed: SealedChunk?
+        recorder.onEvent = { event in
+            if case .chunkSealed(let chunk) = event {
+                sealed = chunk
+            }
+        }
+
+        // Simulate an active dual-track call with "闭麦听会" enabled.
+        recorder.systemAudioMixer.setActive(true)
+        recorder.isMicrophoneMuted = true
+
+        let frames = 16_000
+        var sysSamples = [Float](repeating: 0, count: frames)
+        for i in 0..<frames {
+            let t = Float(i) / Float(AudioSettings.sampleRate)
+            sysSamples[i] = 0.55 * sin(2 * .pi * 880 * t)
+        }
+        sysSamples.withUnsafeBufferPointer { ptr in
+            recorder.systemAudioMixer.push(ptr.baseAddress!, count: ptr.count)
+        }
+
+        let source = SyntheticMicSource()
+        try recorder.start(using: source)
+        // Loud office noise hitting the physical microphone while muted:
+        source.emitSine(frames: AVAudioFrameCount(frames), frequency: 440, amplitude: 0.65)
+        recorder.stop(waitForCompression: true)
+
+        let chunk = try XCTUnwrap(sealed)
+        let (splitL, splitR, _) = try SpeechEngine.splitStereoTracks(fileURL: chunk.fileURL)
+        defer {
+            try? FileManager.default.removeItem(at: splitL)
+            try? FileManager.default.removeItem(at: splitR)
+        }
+
+        func rms(of url: URL) throws -> Float {
+            let f = try AVAudioFile(forReading: url)
+            let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length))!
+            try f.read(into: buf)
+            let ptr = buf.floatChannelData![0]
+            var sum: Float = 0
+            for i in 0..<Int(buf.frameLength) { sum += ptr[i] * ptr[i] }
+            return sqrt(sum / max(Float(buf.frameLength), 1))
+        }
+
+        let leftRMS = try rms(of: splitL)
+        let rightRMS = try rms(of: splitR)
+        XCTAssertLessThan(leftRMS, 0.005, "Muted call mic channel must zero out office ambient noise")
+        XCTAssertGreaterThan(rightRMS, 0.25, "Computer system audio channel must keep recording cleanly")
+    }
 }

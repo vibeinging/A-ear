@@ -239,7 +239,12 @@ public enum DayExporter {
         let segments = try store.segments(onDay: day)
         let chunks = try store.chunks(onDay: day)
         let chunkOrigins = Dictionary(uniqueKeysWithValues: chunks.map { ($0.id, $0.origin) })
-        let callChunkIDs = ConversationGrouper.inferCallChunkIDs(segments: segments, chunks: chunks)
+        let callEvents = (try? store.callDetectionTimestampsMS(onDay: day, chunks: chunks)) ?? []
+        let callChunkIDs = ConversationGrouper.inferCallChunkIDs(
+            segments: segments,
+            chunks: chunks,
+            callEventTimesMS: callEvents
+        )
         let conversations = ConversationGrouper.group(segments, callChunkIDs: callChunkIDs, chunkOrigins: chunkOrigins)
         guard !conversations.isEmpty else { return nil }
 

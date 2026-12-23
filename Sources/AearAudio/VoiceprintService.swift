@@ -134,6 +134,15 @@ public actor VoiceprintService {
         /// nil when the sentence had too little speech.
         public var vector: [Float]?
         public var speechMS: Int64
+        /// Top-quartile active speech loudness in dBFS (used to distinguish close-talk vs distant crosstalk).
+        public var rmsDB: Float?
+
+        public init(segmentID: Int64, vector: [Float]?, speechMS: Int64, rmsDB: Float? = nil) {
+            self.segmentID = segmentID
+            self.vector = vector
+            self.speechMS = speechMS
+            self.rmsDB = rmsDB
+        }
     }
 
     /// Voiceprints for the sentences of one chunk. The chunk is decoded once; each sentence's
@@ -197,13 +206,20 @@ public actor VoiceprintService {
                 voiced = Array(samples[Int(startMS) * rate..<Int(endMS) * rate])
             }
             let speechMS = Int64(voiced.count / rate)
+            let rmsDB: Float? = {
+                guard !voiced.isEmpty else { return nil }
+                let winLevels = Self.levels(voiced, windowMS: 20)
+                guard !winLevels.isEmpty else { return nil }
+                let sorted = winLevels.sorted()
+                return sorted[min(sorted.count - 1, (sorted.count * 3) / 4)]
+            }()
             guard speechMS >= Self.minimumSpeechMS else {
-                results.append(Result(segmentID: segment.id, vector: nil, speechMS: speechMS))
+                results.append(Result(segmentID: segment.id, vector: nil, speechMS: speechMS, rmsDB: rmsDB))
                 continue
             }
             if voiced.count > Int(Self.maximumSpeechMS) * rate { voiced = Array(voiced.prefix(Int(Self.maximumSpeechMS) * rate)) }
             let vector = try await embedder.embed(audio: voiced)
-            results.append(Result(segmentID: segment.id, vector: vector, speechMS: speechMS))
+            results.append(Result(segmentID: segment.id, vector: vector, speechMS: speechMS, rmsDB: rmsDB))
         }
         return results
     }

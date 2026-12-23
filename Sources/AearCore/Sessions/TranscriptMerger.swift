@@ -182,7 +182,8 @@ public enum TranscriptMerger {
     public static func plan(
         segments: [SegmentRecord],
         chunks: [ChunkRecord],
-        settings: Settings = .standard
+        settings: Settings = .standard,
+        callEventTimesMS: [Int64] = []
     ) -> Plan {
         guard !segments.isEmpty else {
             return Plan(canonicalSegments: [], mergedInto: [:], inheritedSpeakers: [], mergedSourceTiers: [:])
@@ -192,15 +193,22 @@ public enum TranscriptMerger {
         let sorted = segments.sorted {
             ($0.startMS, $0.endMS, $0.id) < ($1.startMS, $1.endMS, $1.id)
         }
+        let localMeetingChunkIDs = ConversationGrouper.inferCallChunkIDs(
+            segments: sorted,
+            chunks: chunks,
+            callEventTimesMS: callEventTimesMS
+        )
 
         let entries: [Entry] = sorted.map { seg in
             let chunk = chunkMap[seg.chunkID]
             let deviceName = chunk?.deviceName ?? ""
             let tier = RecordingSourceTier.classify(deviceName: deviceName)
+            let isLocalMeeting = localMeetingChunkIDs.contains(seg.chunkID)
             let spoken = TranscriptText.spokenText(seg.text).lowercased()
             return Entry(
                 segment: seg,
                 tier: tier,
+                isLocalMeeting: isLocalMeeting,
                 deviceName: deviceName,
                 chunkStartMS: chunk?.startMS,
                 chunkEndMS: chunk.map { $0.startMS + max($0.durationMS, 0) },
@@ -345,6 +353,52 @@ public enum TranscriptMerger {
             }
         }
 
+        // When a local call/meeting overlaps in time with ambient recordings (e.g. Watch/iPhone
+        // background audio or stray mono ambient mic), suppress colliding unmatched ambient chatter
+        // so the local meeting remains clean and unsplit.
+        if !localMeetingChunkIDs.isEmpty {
+            let meetingSegs = canonicalSegments.filter { localMeetingChunkIDs.contains($0.chunkID) }
+            if !meetingSegs.isEmpty {
+                var activeMeetingSpans: [(startMS: Int64, endMS: Int64)] = []
+                let byChunk = Dictionary(grouping: meetingSegs, by: \.chunkID)
+                for (chunkID, segs) in byChunk {
+                    let minSeg = segs.map(\.startMS).min() ?? 0
+                    let maxSeg = segs.map(\.endMS).max() ?? minSeg
+                    if let chunk = chunkMap[chunkID], chunk.durationMS > 0 {
+                        activeMeetingSpans.append((
+                            startMS: min(chunk.startMS, minSeg),
+                            endMS: max(chunk.startMS + chunk.durationMS, maxSeg)
+                        ))
+                    } else {
+                        activeMeetingSpans.append((startMS: minSeg, endMS: maxSeg))
+                    }
+                }
+
+                canonicalSegments.removeAll { seg in
+                    guard !localMeetingChunkIDs.contains(seg.chunkID), !seg.isManuallyLabelled else {
+                        return false
+                    }
+                    let dur = max(Int64(1), seg.endMS - seg.startMS)
+                    let mid = (seg.startMS + seg.endMS) / 2
+                    let collides = activeMeetingSpans.contains { span in
+                        if mid >= span.startMS && mid <= span.endMS { return true }
+                        let overlap = min(seg.endMS, span.endMS) - max(seg.startMS, span.startMS)
+                        return overlap > 0 && Double(overlap) / Double(dur) >= 0.50
+                    }
+                    guard collides else { return false }
+
+                    if seg.id > 0,
+                       let nearest = meetingSegs.min(by: {
+                           temporalDistance(seg, $0) < temporalDistance(seg, $1)
+                       }),
+                       nearest.id > 0 {
+                        mergedInto[seg.id] = nearest.id
+                    }
+                    return true
+                }
+            }
+        }
+
         canonicalSegments.sort {
             ($0.startMS, $0.endMS, $0.id) < ($1.startMS, $1.endMS, $1.id)
         }
@@ -362,6 +416,7 @@ public enum TranscriptMerger {
     private struct Entry {
         var segment: SegmentRecord
         var tier: RecordingSourceTier
+        var isLocalMeeting: Bool
         var deviceName: String
         var chunkStartMS: Int64?
         var chunkEndMS: Int64?
@@ -370,7 +425,7 @@ public enum TranscriptMerger {
     }
 
     private enum TrackKey: Hashable {
-        case device(tier: RecordingSourceTier, name: String)
+        case device(tier: RecordingSourceTier, name: String, isLocalMeeting: Bool)
         case chunk(Int64)
     }
 
@@ -378,6 +433,7 @@ public enum TranscriptMerger {
         var key: TrackKey
         var indices: [Int]
         var hasManualSpeaker: Bool
+        var hasLocalMeeting: Bool
         var maxTier: RecordingSourceTier
         var totalSpokenChars: Int
         var hasSettledSpeaker: Bool
@@ -496,7 +552,11 @@ public enum TranscriptMerger {
         var grouped: [TrackKey: [Int]] = [:]
         for idx in component {
             let entry = entries[idx]
-            let key = TrackKey.device(tier: entry.tier, name: entry.deviceName.lowercased())
+            let key = TrackKey.device(
+                tier: entry.tier,
+                name: entry.deviceName.lowercased(),
+                isLocalMeeting: entry.isLocalMeeting
+            )
             grouped[key, default: []].append(idx)
         }
         if grouped.count <= 1 {
@@ -512,6 +572,7 @@ public enum TranscriptMerger {
                 return (a.startMS, a.endMS, a.id) < (b.startMS, b.endMS, b.id)
             }
             let hasManual = indices.contains { entries[$0].segment.isManuallyLabelled }
+            let hasMeeting = indices.contains { entries[$0].isLocalMeeting }
             let maxTier = indices.map { entries[$0].tier }.max() ?? .mac
             let totalSpoken = indices.reduce(0) { $0 + entries[$1].spokenChars.count }
             let hasSettled = indices.contains { entries[$0].segment.displaySpeaker != nil }
@@ -521,6 +582,7 @@ public enum TranscriptMerger {
                 key: key,
                 indices: indices,
                 hasManualSpeaker: hasManual,
+                hasLocalMeeting: hasMeeting,
                 maxTier: maxTier,
                 totalSpokenChars: totalSpoken,
                 hasSettledSpeaker: hasSettled,
@@ -536,8 +598,11 @@ public enum TranscriptMerger {
         settings: Settings
     ) -> Track {
         let sorted = tracks.sorted { lhs, rhs in
+            if lhs.hasManualSpeaker != rhs.hasManualSpeaker {
+                return lhs.hasManualSpeaker
+            }
             let lKey = (
-                lhs.hasManualSpeaker ? 1 : 0,
+                lhs.hasLocalMeeting ? 1 : 0,
                 lhs.maxTier.rawValue,
                 lhs.totalSpokenChars,
                 lhs.hasSettledSpeaker ? 1 : 0,
@@ -545,7 +610,7 @@ public enum TranscriptMerger {
                 -lhs.minSegmentID
             )
             let rKey = (
-                rhs.hasManualSpeaker ? 1 : 0,
+                rhs.hasLocalMeeting ? 1 : 0,
                 rhs.maxTier.rawValue,
                 rhs.totalSpokenChars,
                 rhs.hasSettledSpeaker ? 1 : 0,
@@ -561,6 +626,10 @@ public enum TranscriptMerger {
         var bestChallenger: Track?
         for challenger in sorted.dropFirst() {
             if leader.hasManualSpeaker && !challenger.hasManualSpeaker {
+                continue
+            }
+            // Local meeting audio always takes precedence over colliding ambient audio.
+            if leader.hasLocalMeeting && !challenger.hasLocalMeeting {
                 continue
             }
             guard challenger.totalSpokenChars >= leader.totalSpokenChars + settings.completenessMinExtraChars,
@@ -583,6 +652,12 @@ public enum TranscriptMerger {
             }
         }
         return bestChallenger ?? leader
+    }
+
+    private static func temporalDistance(_ a: SegmentRecord, _ b: SegmentRecord) -> Int64 {
+        if a.endMS < b.startMS { return b.startMS - a.endMS }
+        if b.endMS < a.startMS { return a.startMS - b.endMS }
+        return 0
     }
 
     private static func bestMatch(for loserIdx: Int, among candidates: [Int], entries: [Entry]) -> Int {

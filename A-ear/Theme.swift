@@ -230,6 +230,9 @@ struct ObservedLiveWaveform: View {
 struct DualTrackCallMeterBanner: View {
     @ObservedObject var meter: AudioMeterState
     let title: String
+    var isMicMuted: Bool = false
+    var isHardwareMuted: Bool = false
+    var onToggleMicMute: (() -> Void)? = nil
     let onOpenPrivacy: () -> Void
 
     var body: some View {
@@ -242,11 +245,38 @@ struct DualTrackCallMeterBanner: View {
                     .font(AearFont.metaMedium)
                     .foregroundStyle(AearTheme.cerulean)
                     .lineLimit(1)
-                Spacer()
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if let onToggleMicMute {
+                    Button(action: onToggleMicMute) {
+                        HStack(spacing: 3) {
+                            Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.slash")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(isMicMuted ? (isHardwareMuted ? "硬件闭麦" : "仅电脑声") : "闭麦听会")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(isMicMuted ? Color.white : AearTheme.cerulean)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            isMicMuted ? AearTheme.coralAmber : AearTheme.cerulean.opacity(0.13),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help(
+                        isMicMuted
+                            ? (isHardwareMuted
+                                ? "检测到麦克风硬件已静音，已自动屏蔽环境底噪（点击可锁定手动闭麦）"
+                                : "当前仅录制电脑系统声音，点击恢复麦克风双轨收音")
+                            : "闭麦听会：通话中临时屏蔽麦克风环境音，仅录制电脑系统声音"
+                    )
+                }
             }
 
             HStack(spacing: 10) {
-                trackMeter(label: "我", level: meter.currentLevel, tint: AearTheme.coralAmber)
+                trackMeter(label: isMicMuted ? "闭麦" : "我", level: isMicMuted ? 0 : meter.currentLevel, tint: AearTheme.coralAmber)
                 trackMeter(label: "对方", level: meter.systemLevel, tint: AearTheme.cerulean)
             }
 

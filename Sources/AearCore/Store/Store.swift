@@ -79,7 +79,8 @@ public final class Store: @unchecked Sendable {
             segmentID INTEGER PRIMARY KEY,
             vector BLOB NOT NULL,
             speechMS INTEGER NOT NULL,
-            model TEXT NOT NULL
+            model TEXT NOT NULL,
+            rmsDB REAL
         )
         """,
         // Sentences the user confirmed as (or as not) a speaker: the voice samples matching uses.
@@ -167,6 +168,10 @@ public final class Store: @unchecked Sendable {
         }
         if !segmentCols.contains("refinedText") {
             try db.execute("ALTER TABLE segments ADD COLUMN refinedText TEXT")
+        }
+        let vpCols = Set(try db.query("PRAGMA table_info(segment_voiceprints)", []) { $0.text(1) })
+        if !vpCols.contains("rmsDB") {
+            try db.execute("ALTER TABLE segment_voiceprints ADD COLUMN rmsDB REAL")
         }
         if !segmentCols.contains("refinedModel") {
             try db.execute("ALTER TABLE segments ADD COLUMN refinedModel TEXT")
@@ -277,6 +282,26 @@ public final class Store: @unchecked Sendable {
     public func events(limit: Int = 200) throws -> [EventRecord] {
         try db.query("SELECT id, timeMS, kind, message FROM events ORDER BY id DESC LIMIT \(max(0, limit))", []) { s in
             EventRecord(id: s.integer(0), timeMS: s.integer(1), kind: EventKind(rawValue: s.text(2)) ?? .error, message: s.text(3))
+        }
+    }
+
+    /// Returns indexed event timestamps on `day` where A-ear detected an active local call/meeting.
+    public func callDetectionTimestampsMS(onDay day: String, chunks dayChunks: [ChunkRecord]? = nil) throws -> [Int64] {
+        let resolvedChunks = try dayChunks ?? chunks(onDay: day)
+        guard let minStart = resolvedChunks.map(\.startMS).min(),
+              let maxEnd = resolvedChunks.map({ $0.startMS + max($0.durationMS, 0) }).max() else {
+            return []
+        }
+        return try db.query(
+            """
+            SELECT timeMS FROM events
+            WHERE timeMS BETWEEN ? AND ?
+              AND (message LIKE '检测到「%」通话%' OR message LIKE '已临时开启线上讲座%')
+            ORDER BY timeMS
+            """,
+            [.integer(minStart - 20_000), .integer(maxEnd + 5_000)]
+        ) { s in
+            s.integer(0)
         }
     }
 
@@ -728,11 +753,21 @@ public final class Store: @unchecked Sendable {
         )
         try db.transaction {
             let allSegments = try segments(onDay: day, includeMerged: true)
+                .filter { $0.mergedIntoID != SegmentRecord.suppressedCrosstalkSentinelID }
             let dayChunks = try chunks(onDay: day)
-            let plan = TranscriptMerger.plan(segments: allSegments, chunks: dayChunks, settings: settings)
+            let callEvents = (try? callDetectionTimestampsMS(onDay: day, chunks: dayChunks)) ?? []
+            let plan = TranscriptMerger.plan(
+                segments: allSegments,
+                chunks: dayChunks,
+                settings: settings,
+                callEventTimesMS: callEvents
+            )
             computedPlan = plan
 
-            try db.execute("UPDATE segments SET mergedIntoID = NULL, mergedSources = NULL WHERE day = ?", [.text(day)])
+            try db.execute(
+                "UPDATE segments SET mergedIntoID = NULL, mergedSources = NULL WHERE day = ? AND COALESCE(mergedIntoID, 0) >= 0",
+                [.text(day)]
+            )
             for (foldedID, winnerID) in plan.mergedInto {
                 try db.execute(
                     "UPDATE segments SET mergedIntoID = ? WHERE id = ?",
@@ -763,6 +798,23 @@ public final class Store: @unchecked Sendable {
             }
         }
         return computedPlan
+    }
+
+    /// Non-destructively updates which dual-track Left-channel utterances on `day` are hidden
+    /// as office ambient crosstalk (`mergedIntoID = -1`), restoring any rows no longer suppressed.
+    public func setDualTrackCrosstalkSuppression(onDay day: String, suppressedIDs: Set<Int64>) throws {
+        try db.transaction {
+            try db.execute(
+                "UPDATE segments SET mergedIntoID = NULL WHERE day = ? AND mergedIntoID = ?",
+                [.text(day), .integer(SegmentRecord.suppressedCrosstalkSentinelID)]
+            )
+            for id in suppressedIDs {
+                try db.execute(
+                    "UPDATE segments SET mergedIntoID = ? WHERE id = ? AND day = ?",
+                    [.integer(SegmentRecord.suppressedCrosstalkSentinelID), .integer(id), .text(day)]
+                )
+            }
+        }
     }
 
     /// Recomputes multi-source transcript merging across all days that have segments.

@@ -264,6 +264,9 @@ private struct SidebarDualTrackBanner: View {
             DualTrackCallMeterBanner(
                 meter: recorder.meter,
                 title: recorder.activeMeeting.map { "\($0.app.displayName)中 · 双轨" } ?? "双轨录制中",
+                isMicMuted: recorder.isEffectiveCallMicMuted,
+                isHardwareMuted: recorder.isHardwareInputMuted && !recorder.isCallMicMuted,
+                onToggleMicMute: { recorder.toggleCallMicMute() },
                 onOpenPrivacy: { recorder.openSystemAudioPrivacySettings() }
             )
         }

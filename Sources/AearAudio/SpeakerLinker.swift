@@ -74,9 +74,20 @@ public actor SpeakerLinker {
         guard !targets.isEmpty else { return }
         for result in try await service.voiceprints(chunk: chunk, segments: targets) {
             if let vector = result.vector {
-                try store.saveVoiceprint(segmentID: result.segmentID, vector: vector, speechMS: result.speechMS, model: VoiceprintService.modelName)
+                try store.saveVoiceprint(
+                    segmentID: result.segmentID,
+                    vector: vector,
+                    speechMS: result.speechMS,
+                    model: VoiceprintService.modelName,
+                    rmsDB: result.rmsDB
+                )
             } else {
-                try store.markNoVoiceprint(segmentID: result.segmentID, speechMS: result.speechMS, model: VoiceprintService.modelName)
+                try store.markNoVoiceprint(
+                    segmentID: result.segmentID,
+                    speechMS: result.speechMS,
+                    model: VoiceprintService.modelName,
+                    rmsDB: result.rmsDB
+                )
             }
         }
     }
@@ -181,9 +192,19 @@ public actor SpeakerLinker {
                 if isStereo { dualTrackChunkIDs.insert(chunk.id) }
             }
         }
+        let allDaySegments = try store.segments(onDay: day, includeMerged: true)
+        let metas = (try? store.voiceprintMetas(onDay: day)) ?? [:]
+        let suppressedCrosstalk = DualTrackCrosstalkFilter.suppressedSegmentIDs(
+            segments: allDaySegments,
+            voiceprintMetas: metas,
+            matcher: matcher,
+            dualTrackChunkIDs: dualTrackChunkIDs
+        )
+        try? store.setDualTrackCrosstalkSuppression(onDay: day, suppressedIDs: suppressedCrosstalk)
+
         let changes = SpeakerPropagation.plan(
-            segments: try store.segments(onDay: day, includeMerged: true),
-            voiceprints: try store.voiceprints(onDay: day),
+            segments: allDaySegments.filter { !suppressedCrosstalk.contains($0.id) },
+            voiceprints: metas.mapValues(\.vector),
             matcher: matcher,
             dualTrackChunkIDs: dualTrackChunkIDs
         )

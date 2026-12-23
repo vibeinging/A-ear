@@ -108,6 +108,27 @@ public enum AudioDevices {
         inputs().filter { $0.transport != "虚拟" && $0.transport != "聚合设备" }
     }
 
+    /// Returns true when the CoreAudio input device reports hardware/driver input mute
+    /// (e.g. physical mute button on USB conference speakerphones or headsets).
+    public static func isInputMuted(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != 0 else { return false }
+        let elements: [AudioObjectPropertyElement] = [kAudioObjectPropertyElementMain, 1]
+        for element in elements {
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: element
+            )
+            guard AudioObjectHasProperty(deviceID, &address) else { continue }
+            var muted: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &muted) == noErr, muted != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Details
 
     private static func allDeviceIDs() -> [AudioDeviceID] {

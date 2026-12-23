@@ -338,8 +338,15 @@ public struct SpeechEngine: Sendable {
         let leftResult = try await transcribeSingleChannel(fileURL: leftURL)
         let rightResult = try await transcribeSingleChannel(fileURL: rightURL)
 
+        let leftRMS = Self.segmentRMSLevelsDB(fileURL: leftURL, segments: leftResult.segments)
+        let filteredLeft = Self.filterDualTrackLeftChannel(
+            left: leftResult.segments,
+            right: rightResult.segments,
+            leftRMSDB: leftRMS
+        )
+
         var merged: [TranscribedSegment] = []
-        for var seg in leftResult.segments {
+        for var seg in filteredLeft.kept {
             seg.speakerID = "spk_self"
             seg.speakerLabel = "我"
             seg.speakerSource = .auto
@@ -354,7 +361,11 @@ public struct SpeechEngine: Sendable {
 
         var details: [String] = []
         if verbose {
-            details.append("双轨分声道转写：左轨(我) \(leftResult.segments.count) 句，右轨(对方) \(rightResult.segments.count) 句")
+            details.append(
+                "双轨分声道转写：左轨(我) \(filteredLeft.kept.count)/\(leftResult.segments.count) 句"
+                + "（剔除外放回声 \(filteredLeft.droppedEchoCount) 句、远场微弱串音 \(filteredLeft.droppedDistantCount) 句），"
+                + "右轨(对方) \(rightResult.segments.count) 句"
+            )
             details.append(contentsOf: leftResult.details.map { "[左/我] \($0)" })
             details.append(contentsOf: rightResult.details.map { "[右/对方] \($0)" })
         }
@@ -368,9 +379,165 @@ public struct SpeechEngine: Sendable {
             pauses: (leftResult.pauses + rightResult.pauses).sorted { $0.startMS < $1.startMS },
             speech: (leftResult.speech + rightResult.speech).sorted { $0.startMS < $1.startMS },
             skippedRecognition: leftResult.skippedRecognition && rightResult.skippedRecognition,
-            droppedSegments: leftResult.droppedSegments + rightResult.droppedSegments,
+            droppedSegments: leftResult.droppedSegments
+                + rightResult.droppedSegments
+                + filteredLeft.droppedEchoCount
+                + filteredLeft.droppedDistantCount,
             details: details
         )
+    }
+
+    /// Removes two classes of unwanted microphone bleed on the Left ("我") channel of dual-track calls:
+    /// 1. Acoustic speakerphone echo: utterances played out of speakers on the Right ("对方") channel
+    ///    and re-captured by an open mic (e.g. `MN108` speakerphone or MacBook speakers).
+    /// 2. Extreme distant room murmurs (>= 20 dB below confirmed close-talk speech in the same chunk
+    ///    and below -42 dBFS).
+    public static func filterDualTrackLeftChannel(
+        left: [TranscribedSegment],
+        right: [TranscribedSegment],
+        leftRMSDB: [Float?] = []
+    ) -> (kept: [TranscribedSegment], droppedEchoCount: Int, droppedDistantCount: Int) {
+        guard !left.isEmpty else { return ([], 0, 0) }
+
+        let preparedRight: [(seg: TranscribedSegment, spoken: String, chars: [Character])] = right.compactMap { seg in
+            let s = TranscriptText.spokenText(seg.text).lowercased()
+            guard !s.isEmpty else { return nil }
+            return (seg, s, Array(s))
+        }
+
+        // Compute close-talk reference peak from non-trivial Left utterances before echo pruning.
+        let validRMS = leftRMSDB.compactMap { $0 }.filter { $0 > -95 }
+        let maxLeftRMS = validRMS.max()
+
+        var afterEcho: [(seg: TranscribedSegment, rms: Float?)] = []
+        var droppedEcho = 0
+
+        for (idx, lSeg) in left.enumerated() {
+            let rms: Float? = idx < leftRMSDB.count ? leftRMSDB[idx] : nil
+            let lSpoken = TranscriptText.spokenText(lSeg.text).lowercased()
+            let lChars = Array(lSpoken)
+            guard !lChars.isEmpty else {
+                afterEcho.append((lSeg, rms))
+                continue
+            }
+
+            var isEcho = false
+            if !preparedRight.isEmpty {
+                // Speakerphone echo arrives in the mic concurrently or slightly delayed (up to ~850 ms)
+                // relative to the digital system stream.
+                let overlappingRight = preparedRight.filter { r in
+                    lSeg.startMS <= r.seg.endMS + 850 && lSeg.endMS >= r.seg.startMS - 250
+                }
+
+                if !overlappingRight.isEmpty {
+                    if lChars.count >= 4 {
+                        let combinedRightChars = overlappingRight.flatMap(\.chars)
+                        let lcs = dualTrackLCS(lChars, combinedRightChars)
+                        let containment = Double(lcs) / Double(lChars.count)
+                        let bigram = dualTrackBigramContainment(shorter: lChars, longer: combinedRightChars)
+                        if (containment >= 0.72 && bigram >= 0.35) || containment >= 0.85 {
+                            isEcho = true
+                        }
+                    } else if lChars.count == 3 {
+                        isEcho = overlappingRight.contains { r in
+                            lSeg.startMS >= r.seg.startMS - 150
+                                && lSeg.startMS <= r.seg.endMS + 650
+                                && (r.spoken == lSpoken || (r.chars.count <= 9 && r.spoken.contains(lSpoken)))
+                        }
+                    } else if lChars.count == 2 {
+                        let quietRelativeToPeak: Bool = {
+                            guard let rms, let peak = maxLeftRMS, peak >= -26 else { return true }
+                            return rms <= peak - 4.5
+                        }()
+                        if quietRelativeToPeak {
+                            isEcho = overlappingRight.contains { r in
+                                lSeg.startMS >= r.seg.startMS - 100
+                                    && lSeg.startMS <= r.seg.startMS + 650
+                                    && r.spoken == lSpoken
+                            }
+                        }
+                    }
+                }
+            }
+
+            if isEcho {
+                droppedEcho += 1
+            } else {
+                afterEcho.append((lSeg, rms))
+            }
+        }
+
+        // Distant faint background murmur gate (only engages when confirmed near-field speech >= -30 dBFS exists).
+        let nearFieldPeak = afterEcho.compactMap(\.rms).filter { $0 >= -30.0 }.max()
+        var kept: [TranscribedSegment] = []
+        var droppedDistant = 0
+        for item in afterEcho {
+            if let peak = nearFieldPeak, let rms = item.rms,
+               rms <= peak - 20.0, rms < -42.0 {
+                droppedDistant += 1
+            } else {
+                kept.append(item.seg)
+            }
+        }
+        return (kept, droppedEcho, droppedDistant)
+    }
+
+    private static func segmentRMSLevelsDB(fileURL: URL, segments: [TranscribedSegment]) -> [Float?] {
+        guard !segments.isEmpty,
+              let samples = try? VoiceprintService.readChannel16k(fileURL, channelIndex: nil),
+              !samples.isEmpty else {
+            return Array(repeating: nil, count: segments.count)
+        }
+        let rate = 16 // samples per ms at 16 kHz
+        return segments.map { seg in
+            let from = max(0, min(samples.count, Int(seg.startMS) * rate))
+            let to = max(from, min(samples.count, Int(seg.endMS) * rate))
+            guard to - from >= 160 else { return nil }
+            let levels = VoiceprintService.levels(Array(samples[from..<to]), windowMS: 20)
+            guard !levels.isEmpty else { return nil }
+            // Top-quartile active speech window RMS avoids penalizing pauses inside a sentence.
+            let sorted = levels.sorted()
+            let q75Index = min(sorted.count - 1, (sorted.count * 3) / 4)
+            return sorted[q75Index]
+        }
+    }
+
+    private static func dualTrackBigramContainment(shorter: [Character], longer: [Character]) -> Double {
+        guard shorter.count >= 2, longer.count >= 2 else { return 0 }
+        var counts: [String: Int] = [:]
+        counts.reserveCapacity(longer.count - 1)
+        for i in 0..<(longer.count - 1) {
+            let key = String([longer[i], longer[i + 1]])
+            counts[key, default: 0] += 1
+        }
+        var hit = 0
+        for i in 0..<(shorter.count - 1) {
+            let key = String([shorter[i], shorter[i + 1]])
+            if let rem = counts[key], rem > 0 {
+                hit += 1
+                counts[key] = rem - 1
+            }
+        }
+        return Double(hit) / Double(shorter.count - 1)
+    }
+
+    private static func dualTrackLCS(_ a: [Character], _ b: [Character]) -> Int {
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        let (rows, cols) = a.count >= b.count ? (a, b) : (b, a)
+        var prev = [Int](repeating: 0, count: cols.count + 1)
+        var curr = [Int](repeating: 0, count: cols.count + 1)
+        for chA in rows {
+            for (j, chB) in cols.enumerated() {
+                if chA == chB {
+                    curr[j + 1] = prev[j] + 1
+                } else {
+                    curr[j + 1] = max(prev[j + 1], curr[j])
+                }
+            }
+            swap(&prev, &curr)
+            for k in curr.indices { curr[k] = 0 }
+        }
+        return prev[cols.count]
     }
 
     /// Splits a 2-channel stereo audio file into two temporary mono Float32 `.caf` files.

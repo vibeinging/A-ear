@@ -2,15 +2,15 @@
   "use strict";
 
   const FALLBACK_RELEASE = {
-    version: "v0.1.4",
-    dmgName: "A-ear-0.1.4.dmg",
-    dmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.4/A-ear-0.1.4.dmg",
-    sizeText: "12.3 MB",
-    sha256: "cb1bf969cd1a89ce1a0e83bc33c61b6040f32a2b8caf9f00a0f00140728aa9d6",
-    intelDmgName: "A-ear-0.1.4-intel-x86_64.dmg",
-    intelDmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.4/A-ear-0.1.4-intel-x86_64.dmg",
+    version: "v0.1.5",
+    dmgName: "A-ear-0.1.5.dmg",
+    dmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.5/A-ear-0.1.5.dmg",
+    sizeText: "12.4 MB",
+    sha256: "63667c2cb51fc5d2d52f11542bf6b455884ab8fe9286754480cc46a9786dbf32",
+    intelDmgName: "A-ear-0.1.5-intel-x86_64.dmg",
+    intelDmgUrl: "https://github.com/vibeinging/A-ear/releases/download/v0.1.5/A-ear-0.1.5-intel-x86_64.dmg",
     intelSizeText: "7.4 MB",
-    intelSha256: "29d352cd948352b850f7da3c0705544b2d208b096ec038529b8adfc561142ed0"
+    intelSha256: "2e1409a71ada6ff0a0a03469c8ca749f5c56ef8a35b57fbfc949e3b7bd7e44cb"
   };
 
   let activeRelease = Object.assign({}, FALLBACK_RELEASE);

@@ -240,4 +240,80 @@ final class SpeakerMatcherTests: AearTestCase {
         XCTAssertNil(byID[21], "self-only dual-track chunk segment with unknown vector must not be wiped")
         XCTAssertNil(byID[22], "physical left mic channel must stay spk_self")
     }
+
+    func testDualTrackCrosstalkFilterSuppressesColleagueAndDistantChatterAndRestoresCleanly() throws {
+        let store = try Store(url: storeURL)
+        let day = "2026-12-23"
+        let me = unit(1, 0, 0)
+        let colleague = unit(0, 1, 0)
+        let stranger = unit(0, 0, 1)
+
+        try store.upsertSpeaker(SpeakerRecord(id: "spk_self", name: "我", isSelf: true, source: .localModel, updatedMS: 1))
+        try store.upsertSpeaker(SpeakerRecord(id: "spk_wang", name: "王晔", isSelf: false, source: .manual, updatedMS: 2))
+        try store.addSpeakerEnrollment(speakerID: "spk_self", vector: me, speechMS: 3_000, model: "campplus-v1", createdMS: 10)
+        try store.addSpeakerEnrollment(speakerID: "spk_wang", vector: colleague, speechMS: 3_000, model: "campplus-v1", createdMS: 11)
+
+        var chunk = ChunkRecord(
+            startMS: 10_000, durationMS: 30_000, day: day,
+            filePath: "/tmp/dual-call.caf", deviceName: "MN108(0.0.3) · 腾讯会议", audioState: .kept
+        )
+        try store.insertChunk(&chunk)
+
+        let rawSegments = [
+            // 0: User close-talk on Left channel -> keep
+            SegmentRecord(chunkID: chunk.id, startMS: 10_000, endMS: 13_000, day: day, text: "那我们先对齐一下接口字段", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+            // 1: Short backchannel (< 1.2s) -> always keep
+            SegmentRecord(chunkID: chunk.id, startMS: 13_200, endMS: 13_800, day: day, text: "嗯对", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+            // 2: Enrolled office colleague speaking nearby -> suppress
+            SegmentRecord(chunkID: chunk.id, startMS: 14_000, endMS: 17_000, day: day, text: "王晔在旁边工位打电话聊排期", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+            // 3: Distant unknown office chatter (low self similarity + >= 8 dB quieter than user) -> suppress
+            SegmentRecord(chunkID: chunk.id, startMS: 17_500, endMS: 19_500, day: day, text: "远处茶水间讨论下午茶点什么", speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto),
+            // 4: Remote meeting participant on Right channel -> keep untouched
+            SegmentRecord(chunkID: chunk.id, startMS: 20_000, endMS: 23_000, day: day, text: "好的接口文档我发群里了", speakerID: nil, speakerLabel: "对方", speakerSource: .auto),
+            // 5: Manually confirmed segment -> never suppress
+            SegmentRecord(chunkID: chunk.id, startMS: 23_500, endMS: 26_000, day: day, text: "手动确认是我说的", speakerID: "spk_self", speakerLabel: "我", speakerSource: .manual),
+        ]
+        try store.recordTranscript(
+            TranscriptRecord(chunkID: chunk.id, state: .done, engine: "speechTranscriber", finishedMS: 40_000),
+            segments: rawSegments
+        )
+
+        let saved = try store.segments(chunkID: chunk.id)
+        XCTAssertEqual(saved.count, 6)
+
+        try store.saveVoiceprint(segmentID: saved[0].id, vector: me, speechMS: 2_600, model: "campplus-v1", rmsDB: -18.0)
+        try store.saveVoiceprint(segmentID: saved[1].id, vector: colleague, speechMS: 550, model: "campplus-v1", rmsDB: -24.0)
+        try store.saveVoiceprint(segmentID: saved[2].id, vector: colleague, speechMS: 2_400, model: "campplus-v1", rmsDB: -21.0)
+        try store.saveVoiceprint(segmentID: saved[3].id, vector: stranger, speechMS: 1_600, model: "campplus-v1", rmsDB: -30.0)
+        try store.saveVoiceprint(segmentID: saved[4].id, vector: stranger, speechMS: 2_500, model: "campplus-v1", rmsDB: -19.0)
+        try store.saveVoiceprint(segmentID: saved[5].id, vector: colleague, speechMS: 2_200, model: "campplus-v1", rmsDB: -22.0)
+
+        let metas = try store.voiceprintMetas(onDay: day)
+        XCTAssertEqual(metas[saved[0].id]?.rmsDB ?? 0, -18.0, accuracy: 0.01)
+
+        let matcher = SpeakerMatcher(samples: try store.speakerSamples())
+        let suppressed = DualTrackCrosstalkFilter.suppressedSegmentIDs(
+            segments: saved,
+            voiceprintMetas: metas,
+            matcher: matcher,
+            dualTrackChunkIDs: [chunk.id]
+        )
+        XCTAssertEqual(suppressed, [saved[2].id, saved[3].id])
+
+        // Persist suppression and verify non-destructive hiding across Store queries and TranscriptMerger reconciliation.
+        try store.setDualTrackCrosstalkSuppression(onDay: day, suppressedIDs: suppressed)
+        _ = try store.reconcileOverlappingSegments(onDay: day)
+
+        let visible = try store.segments(onDay: day)
+        XCTAssertEqual(visible.map(\.id), [saved[0].id, saved[1].id, saved[4].id, saved[5].id])
+        XCTAssertTrue(try store.searchSegments(query: "茶水间").isEmpty, "Suppressed crosstalk must not pollute search")
+
+        let allWithMerged = try store.segments(onDay: day, includeMerged: true)
+        let suppressedRows = allWithMerged.filter { $0.mergedIntoID == SegmentRecord.suppressedCrosstalkSentinelID }
+        XCTAssertEqual(Set(suppressedRows.map(\.id)), suppressed)
+
+        // Clearing suppression restores all rows cleanly without re-transcribing.
+        try store.setDualTrackCrosstalkSuppression(onDay: day, suppressedIDs: [])
+        XCTAssertEqual(try store.segments(onDay: day).count, 6)
+    }
 }

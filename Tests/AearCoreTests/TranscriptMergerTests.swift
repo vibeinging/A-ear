@@ -221,6 +221,49 @@ final class TranscriptMergerTests: AearTestCase {
         XCTAssertTrue(plan.mergedInto.isEmpty)
     }
 
+    func testLocalMeetingOverridesCollidingAmbientAudioWhilePreservingOutsideAmbient() {
+        // Local Mac meeting covers [60s, 240s]; Watch ambient recording runs [0s, 300s].
+        let macMeeting = makeChunk(id: 1, startOffsetMS: 60_000, durationMS: 180_000, device: "MN108(0.0.3) + 系统音频")
+        let watchAmbient = makeChunk(id: 2, startOffsetMS: 0, durationMS: 300_000, device: "Apple Watch")
+
+        // 1. Pre-meeting hallway talk (outside meeting window) -> preserved.
+        let preAmbient = makeSeg(id: 201, chunkID: 2, startOffsetMS: 15_000, endOffsetMS: 20_000, text: "开会前先去茶水间接杯水。")
+
+        // 2. Same utterance during meeting where ambient picked up extra room chatter -> local meeting still wins.
+        let meetingSelf = makeSeg(
+            id: 202, chunkID: 1, startOffsetMS: 80_000, endOffsetMS: 85_000,
+            text: "第一期先打通日报自动化。",
+            speakerID: "spk_self", speakerLabel: "我", speakerSource: .auto
+        )
+        let ambientLongerChallenger = makeSeg(
+            id: 203, chunkID: 2, startOffsetMS: 79_800, endOffsetMS: 86_200,
+            text: "第一期先打通日报自动化旁边顺便帮我拿份快递。"
+        )
+
+        // 3. Remote peer in meeting + colliding unmatched office ambient chatter -> peer kept, ambient suppressed.
+        let meetingPeer = makeSeg(
+            id: 204, chunkID: 1, startOffsetMS: 120_000, endOffsetMS: 126_000,
+            text: "同意，趋势预警放到第二期接本地大模型。",
+            speakerLabel: "对方", speakerSource: .auto
+        )
+        let collidingOfficeNoise = makeSeg(
+            id: 205, chunkID: 2, startOffsetMS: 150_000, endOffsetMS: 155_000,
+            text: "隔壁工位讨论中午点什么外卖。"
+        )
+
+        // 4. Post-meeting ambient talk (outside meeting window) -> preserved.
+        let postAmbient = makeSeg(id: 206, chunkID: 2, startOffsetMS: 270_000, endOffsetMS: 275_000, text: "散会了把白板擦干净。")
+
+        let plan = TranscriptMerger.plan(
+            segments: [preAmbient, meetingSelf, ambientLongerChallenger, meetingPeer, collidingOfficeNoise, postAmbient],
+            chunks: [macMeeting, watchAmbient]
+        )
+
+        XCTAssertEqual(plan.canonicalSegments.map(\.id), [201, 202, 204, 206])
+        XCTAssertEqual(plan.mergedInto[203], 202)
+        XCTAssertEqual(plan.mergedInto[205], 204)
+    }
+
     func testStoreReconcileDayExporterAndPythonSkillEndToEnd() throws {
         let store = try Store(url: StorageLayout.databaseURL)
         let tz = TimeZone(secondsFromGMT: 8 * 3600)!

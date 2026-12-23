@@ -15,21 +15,52 @@ public struct SpeakerSample: Equatable, Sendable {
     }
 }
 
+/// Voiceprint embedding, active voiced duration, and active speech RMS loudness (dBFS) for one segment.
+public struct SegmentVoiceprintMeta: Equatable, Sendable {
+    public var vector: [Float]
+    public var speechMS: Int64
+    public var rmsDB: Float?
+
+    public init(vector: [Float], speechMS: Int64, rmsDB: Float? = nil) {
+        self.vector = vector
+        self.speechMS = speechMS
+        self.rmsDB = rmsDB
+    }
+}
+
 extension Store {
     // MARK: - Voiceprints
 
-    public func saveVoiceprint(segmentID: Int64, vector: [Float], speechMS: Int64, model: String) throws {
+    public func saveVoiceprint(
+        segmentID: Int64,
+        vector: [Float],
+        speechMS: Int64,
+        model: String,
+        rmsDB: Float? = nil
+    ) throws {
         try db.execute(
-            "INSERT OR REPLACE INTO segment_voiceprints (segmentID, vector, speechMS, model) VALUES (?, ?, ?, ?)",
-            [.integer(segmentID), .blob(Voiceprint.encode(vector)), .integer(speechMS), .text(model)]
+            "INSERT OR REPLACE INTO segment_voiceprints (segmentID, vector, speechMS, model, rmsDB) VALUES (?, ?, ?, ?, ?)",
+            [
+                .integer(segmentID),
+                .blob(Voiceprint.encode(vector)),
+                .integer(speechMS),
+                .text(model),
+                rmsDB.map { .real(Double($0)) } ?? .null,
+            ]
         )
     }
 
     /// Marks a sentence as having too little speech for a voiceprint, so it is not tried again.
-    public func markNoVoiceprint(segmentID: Int64, speechMS: Int64, model: String) throws {
+    public func markNoVoiceprint(segmentID: Int64, speechMS: Int64, model: String, rmsDB: Float? = nil) throws {
         try db.execute(
-            "INSERT OR REPLACE INTO segment_voiceprints (segmentID, vector, speechMS, model) VALUES (?, ?, ?, ?)",
-            [.integer(segmentID), .blob(Data()), .integer(speechMS), .text(model)]
+            "INSERT OR REPLACE INTO segment_voiceprints (segmentID, vector, speechMS, model, rmsDB) VALUES (?, ?, ?, ?, ?)",
+            [
+                .integer(segmentID),
+                .blob(Data()),
+                .integer(speechMS),
+                .text(model),
+                rmsDB.map { .real(Double($0)) } ?? .null,
+            ]
         )
     }
 
@@ -45,6 +76,23 @@ extension Store {
             "SELECT v.segmentID, v.vector FROM segment_voiceprints v JOIN segments s ON s.id = v.segmentID WHERE s.day = ?",
             [.text(day)]
         )
+    }
+
+    /// Voiceprints together with voiced duration and RMS loudness for every sentence of `day`.
+    public func voiceprintMetas(onDay day: String) throws -> [Int64: SegmentVoiceprintMeta] {
+        let rows = try db.query(
+            "SELECT v.segmentID, v.vector, v.speechMS, v.rmsDB FROM segment_voiceprints v JOIN segments s ON s.id = v.segmentID WHERE s.day = ?",
+            [.text(day)]
+        ) { stmt -> (Int64, [Float]?, Int64, Double?) in
+            (stmt.integer(0), Voiceprint.decode(stmt.blob(1)), stmt.integer(2), stmt.isNull(3) ? nil : stmt.real(3))
+        }
+        var map: [Int64: SegmentVoiceprintMeta] = [:]
+        for (id, vec, ms, rms) in rows {
+            if let vec {
+                map[id] = SegmentVoiceprintMeta(vector: vec, speechMS: ms, rmsDB: rms.map(Float.init))
+            }
+        }
+        return map
     }
 
     /// Voiceprints of every sentence that has one, whatever the day.

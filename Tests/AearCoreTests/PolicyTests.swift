@@ -162,5 +162,59 @@ final class PolicyTests: AearTestCase {
         let longThought = Conversation(startMS: 1000, endMS: 10_000, segments: [seg("下周三前把新版本的性能压测报告发给王老师确认一下进度")])
         XCTAssertFalse(longThought.isNoiseSnippet(hasSummary: false, hasMeeting: false, hasNotes: false, isAmbientBystander: false))
         XCTAssertTrue(longThought.isNoiseSnippet(hasSummary: false, hasMeeting: false, hasNotes: false, isAmbientBystander: true))
+
+        // Local call/meeting fallback (e.g. external speakerphone without voiceprint match) always wins over ambient bystander.
+        let monoMeeting = Conversation(
+            startMS: 1000,
+            endMS: 300_000,
+            segments: [
+                seg("我们现在分布式在十个节点并行去跑，秒级以内可以返回结果。"),
+                seg("单机百万级到一亿规模下，GPU 加速对离线构建性能提升明显。"),
+                seg("异地多中心方案已经配好，下周可以拉通测试。"),
+                seg("好的，那先按千万级数据规模准备环境。")
+            ]
+        )
+        XCTAssertFalse(
+            monoMeeting.isNoiseSnippet(
+                hasSummary: false,
+                hasMeeting: false,
+                hasNotes: false,
+                isAmbientBystander: true,
+                isLocalCallOrMeeting: true
+            )
+        )
+
+        // 1-word accidental test clip ("你好。") stays tucked in snippets.
+        let oneWordTest = Conversation(startMS: 500_000, endMS: 508_000, segments: [seg("你好。")])
+        XCTAssertTrue(
+            oneWordTest.isNoiseSnippet(
+                hasSummary: false,
+                hasMeeting: false,
+                hasNotes: false,
+                isAmbientBystander: false,
+                isLocalCallOrMeeting: true
+            )
+        )
+    }
+
+    func testLocalMeetingDeviceMarkersAndCallEventCorrelation() {
+        XCTAssertTrue(ConversationGrouper.isLocalMeetingDeviceName("MN108(0.0.3) + 系统音频"))
+        XCTAssertTrue(ConversationGrouper.isLocalMeetingDeviceName("MN108(0.0.3) · 通话/会议"))
+        XCTAssertTrue(ConversationGrouper.isLocalMeetingDeviceName("MacBook Pro 麦克风 · 腾讯会议"))
+        XCTAssertTrue(ConversationGrouper.isLocalMeetingDeviceName("TRTC Audio Device"))
+        XCTAssertFalse(ConversationGrouper.isLocalMeetingDeviceName("MN108(0.0.3)"))
+        XCTAssertFalse(ConversationGrouper.isLocalMeetingDeviceName("Apple Watch"))
+
+        let t0: Int64 = 1_798_014_793_356
+        let c1 = ChunkRecord(id: 1868, startMS: t0, durationMS: 302_836, day: "2026-12-23", filePath: "/tmp/1.caf", byteCount: 100, deviceName: "MN108(0.0.3)")
+        let c2 = ChunkRecord(id: 1869, startMS: t0 + 302_839, durationMS: 300_000, day: "2026-12-23", filePath: "/tmp/2.caf", byteCount: 100, deviceName: "MN108(0.0.3)")
+        let laterAmbient = ChunkRecord(id: 1899, startMS: t0 + 900_000, durationMS: 60_000, day: "2026-12-23", filePath: "/tmp/3.caf", byteCount: 100, deviceName: "MN108(0.0.3)")
+
+        let inferred = ConversationGrouper.inferCallChunkIDs(
+            segments: [],
+            chunks: [c1, c2, laterAmbient],
+            callEventTimesMS: [t0 - 53]
+        )
+        XCTAssertEqual(inferred, [1868, 1869])
     }
 }

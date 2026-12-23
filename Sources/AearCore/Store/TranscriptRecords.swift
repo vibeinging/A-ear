@@ -168,6 +168,10 @@ public struct SegmentRecord: Codable, Equatable, Sendable, Identifiable {
     public var speakerSource: LabelSource?
     /// Voice similarity behind an automatic label or a suggestion, 0…1.
     public var speakerScore: Double?
+    /// Sentinel stored in `mergedIntoID` when a dual-track Left-channel utterance is suppressed
+    /// non-destructively as office ambient crosstalk (distinct from positive cross-device merge IDs).
+    public static let suppressedCrosstalkSentinelID: Int64 = -1
+
     /// Non-nil when this sentence was folded into another source's canonical sentence at the same time.
     public var mergedIntoID: Int64?
     /// Comma-separated source tiers represented by this canonical sentence (e.g. `"mac,watch"`).

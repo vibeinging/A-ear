@@ -229,3 +229,89 @@ public enum SpeakerPropagation {
         return changes
     }
 }
+
+/// Identifies Left-channel ("我" microphone track) segments inside dual-track stereo calls that
+/// actually belong to nearby office colleagues or distant background chatter, combining enrolled
+/// CAM++ voiceprints (`spk_self` vs others) with near-field loudness (RMS dBFS).
+public enum DualTrackCrosstalkFilter {
+    /// Minimum voiced duration required before making a voiceprint-based crosstalk decision;
+    /// short backchannels ("嗯", "好", "对") are always preserved.
+    public static let minimumSpeechMS: Int64 = 1_200
+
+    public static func suppressedSegmentIDs(
+        segments: [SegmentRecord],
+        voiceprintMetas: [Int64: SegmentVoiceprintMeta],
+        matcher: SpeakerMatcher,
+        dualTrackChunkIDs: Set<Int64>
+    ) -> Set<Int64> {
+        guard !dualTrackChunkIDs.isEmpty,
+              matcher.speakerIDs.contains("spk_self") else {
+            return []
+        }
+
+        let leftAutoSegments = segments.filter { seg in
+            dualTrackChunkIDs.contains(seg.chunkID)
+                && !seg.isManuallyLabelled
+                && seg.speakerID == "spk_self"
+                && seg.speakerSource == .auto
+        }
+        guard !leftAutoSegments.isEmpty else { return [] }
+
+        var suppressed: Set<Int64> = []
+        let byChunk = Dictionary(grouping: leftAutoSegments, by: \.chunkID)
+
+        for (_, chunkSegs) in byChunk {
+            var evaluated: [(seg: SegmentRecord, meta: SegmentVoiceprintMeta, selfScore: Float, bestOtherScore: Float)] = []
+            for seg in chunkSegs {
+                guard let meta = voiceprintMetas[seg.id] else { continue }
+                let scores = matcher.scores(for: meta.vector, segmentID: seg.id)
+                let selfScore = scores.first(where: { $0.speakerID == "spk_self" })?.score ?? 0
+                let bestOther = scores.first(where: { $0.speakerID != "spk_self" })?.score ?? 0
+                evaluated.append((seg, meta, selfScore, bestOther))
+            }
+            guard !evaluated.isEmpty else { continue }
+
+            // Establish the user's close-talk reference loudness in this chunk from segments
+            // matching "我" (>= suggestThreshold).
+            let confirmedSelfRMS = evaluated
+                .filter { $0.selfScore >= matcher.settings.suggestThreshold }
+                .compactMap { $0.meta.rmsDB }
+                .sorted()
+            let selfReferenceRMS: Float? = confirmedSelfRMS.isEmpty
+                ? nil
+                : confirmedSelfRMS[min(confirmedSelfRMS.count - 1, (confirmedSelfRMS.count * 3) / 4)]
+
+            for item in evaluated where item.meta.speechMS >= minimumSpeechMS {
+                // 1. Positively matches another enrolled/labelled colleague in the office.
+                if item.bestOtherScore >= matcher.settings.autoThreshold,
+                   item.bestOtherScore - item.selfScore >= matcher.settings.autoMargin {
+                    suppressed.insert(item.seg.id)
+                    continue
+                }
+
+                // 2. Clearly non-self voiceprint combined with distant/attenuated mic loudness.
+                if let rms = item.meta.rmsDB {
+                    if let refRMS = selfReferenceRMS {
+                        if item.selfScore < 0.34 && rms <= refRMS - 8.0 {
+                            suppressed.insert(item.seg.id)
+                            continue
+                        }
+                    } else if item.selfScore < 0.30 && rms <= -30.0 {
+                        // User stayed muted/silent throughout this chunk while distant office speech leaked in.
+                        suppressed.insert(item.seg.id)
+                        continue
+                    }
+                }
+
+                // 3. Long (>= 1.8s) nearly-orthogonal stranger voiceprint that is not loud close-talk.
+                if item.meta.speechMS >= 1_800, item.selfScore < 0.18 {
+                    let ceilingDB = selfReferenceRMS.map { $0 - 4.0 } ?? -24.0
+                    if (item.meta.rmsDB ?? -25.0) <= ceilingDB {
+                        suppressed.insert(item.seg.id)
+                    }
+                }
+            }
+        }
+        return suppressed
+    }
+}

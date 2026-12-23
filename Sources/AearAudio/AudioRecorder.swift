@@ -114,6 +114,9 @@ public final class AudioRecorder: @unchecked Sendable {
     private var chunkFramesWritten: Int64 = 0
     private var chunkDroppedFrames: Int64 = 0
     private var deviceName = ""
+    private var _activeMeetingLabel: String?
+    private var _isMicrophoneMuted = false
+    private var chunkMeetingLabel: String?
     private var cutPolicy: ChunkCutPolicy
 
     /// Reported on a recorder queue or on the thread calling `start()` / `stop()`.
@@ -151,6 +154,36 @@ public final class AudioRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return running
+    }
+
+    /// Active local call/meeting label (e.g. "腾讯会议", "飞书会议") so ambient chunks seal cleanly
+    /// at meeting boundaries and mono-fallback meeting chunks preserve their meeting identity.
+    public var activeMeetingLabel: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _activeMeetingLabel
+        }
+        set {
+            lock.lock()
+            _activeMeetingLabel = newValue
+            lock.unlock()
+        }
+    }
+
+    /// When true while dual-track system audio is active, zeroes out the microphone channel
+    /// ("左轨 · 我") so room noise is excluded while computer audio ("右轨 · 对方") keeps recording.
+    public var isMicrophoneMuted: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _isMicrophoneMuted
+        }
+        set {
+            lock.lock()
+            _isMicrophoneMuted = newValue
+            lock.unlock()
+        }
     }
 
     /// Directory for chunks that start from now on. Ignored while `chunkDirectory` is set.
@@ -294,8 +327,13 @@ public final class AudioRecorder: @unchecked Sendable {
         let now = mach_absolute_time()
         if lastLevelHostTime != 0, now &- lastLevelHostTime < Self.levelIntervalTicks { return }
         lastLevelHostTime = now
-        if let onLevel, let level = PCM.levelDB(of: buffer) {
-            onLevel(max(level, -100))
+        let micMutedInDualTrack = isMicrophoneMuted && systemAudioMixer.isActive
+        if let onLevel {
+            if micMutedInDualTrack {
+                onLevel(-100)
+            } else if let level = PCM.levelDB(of: buffer) {
+                onLevel(max(level, -100))
+            }
         }
         if let onSystemLevel, systemAudioMixer.isActive {
             let sample = systemAudioMixer.consumeRecentPeak()
@@ -375,6 +413,9 @@ public final class AudioRecorder: @unchecked Sendable {
         let sysActive = sysScratch.withUnsafeMutableBufferPointer { buf in
             systemAudioMixer.pop(into: buf.baseAddress!, frames: count)
         }
+        if sysActive && isMicrophoneMuted, let micPtr = mic.floatChannelData?[0] {
+            memset(micPtr, 0, count * MemoryLayout<Float>.stride)
+        }
 
         // Mixed mono view (mic + system) feeds real-time live captions & pause-aware cut detection.
         let monoView: AVAudioPCMBuffer
@@ -386,8 +427,16 @@ public final class AudioRecorder: @unchecked Sendable {
         onLivePCM?(monoView)
 
         let desiredChannels: AVAudioChannelCount = sysActive ? 2 : 1
-        if let currentWriter = writer, currentWriter.channels != desiredChannels {
-            sealChunk()
+        let currentMeeting = activeMeetingLabel
+        if let currentWriter = writer {
+            let channelsChanged = currentWriter.channels != desiredChannels
+            let meetingBoundaryCrossed = (chunkMeetingLabel != nil) != (currentMeeting != nil)
+                && currentWriter.channels == 1 && desiredChannels == 1
+            if channelsChanged || meetingBoundaryCrossed {
+                sealChunk()
+            } else if chunkMeetingLabel == nil, let currentMeeting {
+                chunkMeetingLabel = currentMeeting
+            }
         }
 
         if writer == nil {
@@ -601,6 +650,7 @@ public final class AudioRecorder: @unchecked Sendable {
                 channels: channels
             )
             chunkStartMS = startMS
+            chunkMeetingLabel = activeMeetingLabel
             chunkFramesWritten = 0
             lock.lock()
             chunkDroppedFrames = unassignedDroppedFrames
@@ -616,6 +666,8 @@ public final class AudioRecorder: @unchecked Sendable {
     private func sealChunk() {
         guard let closed = writer else { return }
         writer = nil
+        let meetingLabel = chunkMeetingLabel
+        chunkMeetingLabel = nil
         let liveBytes = closed.close()
         guard chunkFramesWritten > 0 else {
             try? FileManager.default.removeItem(at: closed.url)
@@ -624,6 +676,9 @@ public final class AudioRecorder: @unchecked Sendable {
         let recordedDeviceName: String
         if closed.channels == 2, !deviceName.contains("系统") {
             recordedDeviceName = deviceName.isEmpty ? "麦克风 + 系统音频" : "\(deviceName) + 系统音频"
+        } else if let meetingLabel, !meetingLabel.isEmpty,
+                  !deviceName.contains("系统"), !deviceName.contains(" · ") {
+            recordedDeviceName = deviceName.isEmpty ? "麦克风 · \(meetingLabel)" : "\(deviceName) · \(meetingLabel)"
         } else {
             recordedDeviceName = deviceName
         }
